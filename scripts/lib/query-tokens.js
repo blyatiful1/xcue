@@ -13,12 +13,14 @@ const STOP = new Set((
   'you your yours'
 ).split(' '));
 
-// unicode61 keeps letters, numbers and private-use characters, plus our tokenchars.
-const NOT_TOKEN = /[^\p{L}\p{N}\p{Co}.\-_:\\#@+%~]+/gu;
+// unicode61 keeps letters, numbers and private-use characters, plus our tokenchars. Its Unicode tables still class
+// the New Tai Lue vowel signs and U+1CF2-1CF3 as separators (measured on SQLite 3.54.1), though JS calls them letters.
+const NOT_TOKEN = /(?:[^\p{L}\p{N}\p{Co}.\-_:\\#@+%~]|[\u19B0-\u19C0\u19C8\u19C9\u1CF2\u1CF3])+/gu;
 
-// Make a form exactly FTS tokens: replace every other character with a space, split, drop one-character pieces.
+// Make a form exactly FTS tokens: replace every other character with a space, split, drop one-character pieces
+// (counted in code points, so one astral letter is one character).
 function ftsPieces(form) {
-  return form.replace(NOT_TOKEN, ' ').split(' ').filter((p) => p.length >= 2);
+  return form.replace(NOT_TOKEN, ' ').split(' ').filter((p) => p.length >= 3 || (p.length === 2 && p.codePointAt(0) < 0x10000));
 }
 
 function quote(t) {

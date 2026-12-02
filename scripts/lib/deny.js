@@ -67,6 +67,13 @@ function prefixMatches(patternSegs, pathSegs) {
   return true;
 }
 
+// A drive-letter or UNC path is absolute on every platform, so Windows paths in a config normalise anywhere.
+function absPath(p) {
+  const s = String(p);
+  if (/^[A-Za-z]:[\\/]/.test(s) || /^\\\\[^\\]/.test(s)) return path.win32.resolve(s);
+  return path.resolve(s);
+}
+
 function plainUnder(pathN, baseN) {
   return pathN === baseN || pathN.startsWith(baseN.endsWith('/') ? baseN : baseN + '/');
 }
@@ -81,14 +88,14 @@ function makeDeny(cfg, opts = {}) {
   const fileNames = list('fileNames');
   const home = os.homedir();
   const expand = (p) => (p === '~' ? home : p.startsWith('~/') || p.startsWith('~\\') ? path.join(home, p.slice(2)) : p);
-  const prefixes = (d.prefixes || []).map((p) => segs(path.resolve(expand(p))));
-  const allow = (d.allow || []).map((p) => segs(path.resolve(expand(p))));
+  const prefixes = (d.prefixes || []).map((p) => segs(absPath(expand(p))));
+  const allow = (d.allow || []).map((p) => segs(absPath(expand(p))));
   const always = [
     cfg && cfg.xcueHome,
     cfg && cfg.indexDir,
     path.join(home, '.claude', 'projects'),
     ...(opts.always || []),
-  ].filter(Boolean).map((p) => normPath(path.resolve(p)));
+  ].filter(Boolean).map((p) => normPath(absPath(p)));
 
   // Returns null when allowed, else the name of the rule that denied it.
   // abs: absolute path. rel: path below the source root ("" for the root itself). isDir: folder or file.
@@ -105,7 +112,10 @@ function makeDeny(cfg, opts = {}) {
     }
     if (prefixes.length) {
       const ps = absN.split('/').filter((s) => s !== '');
-      if (prefixes.some((p) => prefixMatches(p, ps)) && !allow.some((a) => prefixMatches(a, ps))) return 'prefixes';
+      if (prefixes.some((p) => prefixMatches(p, ps)) && !allow.some((a) => prefixMatches(a, ps))) {
+        // A folder on the way to an allowed path is entered; its other contents stay denied.
+        if (!(isDir && allow.some((a) => a.length > ps.length && ps.every((s, i) => globMatch(a[i], s))))) return 'prefixes';
+      }
     }
     return null;
   }

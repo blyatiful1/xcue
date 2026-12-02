@@ -1,0 +1,23 @@
+{
+  "name": "xcue",
+  "version": "0.1.0",
+  "description": "Pointers into your local Markdown docs: on each prompt, up to three path:lines locations from a local full-text index, and after a compaction the docs you read that changed since. No doc text is injected, nothing leaves the machine.",
+  "author": {
+    "name": "xcue contributors"
+  },
+  "license": "MIT",
+  "keywords": [
+    "docs",
+    "markdown",
+    "search",
+    "full-text",
+    "sqlite",
+    "fts5",
+    "context",
+    "hooks",
+    "compaction"
+  ],
+  "network": {
+    "hosts": []
+  }
+}

@@ -57,8 +57,11 @@ function expandHome(p) {
   return p;
 }
 
+// A drive-letter or UNC path is absolute on every platform, so a Windows config normalises the same anywhere.
 function resolvePath(p) {
-  return path.resolve(expandHome(p));
+  const e = expandHome(p);
+  if (/^[A-Za-z]:[\\/]/.test(e) || /^\\\\[^\\]/.test(e)) return path.win32.resolve(e);
+  return path.resolve(e);
 }
 
 function xcueHome() {
