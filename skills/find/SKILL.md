@@ -26,6 +26,8 @@ Options:
 Reading the output:
 - Each hit is `<rank>. <path>:<first>-<last>`, then the heading trail and a snippet of up to 600 characters, both
   read live from the file. Best hit first; superseded docs rank after current ones.
+- `[snippet withheld: secret in lines a-b]` or `[heading withheld: secret]`: the live text holds a key-shaped secret,
+  so it is not printed. Read those lines only if the task needs them, and never repeat the secret.
 - Paths under the current folder are relative, others absolute. A git doc reads
   `<repo>@<ref>:<relpath>:<first>-<last>`; open it with `git -C <repo> show <ref>:<relpath>`.
 - Hits are pointers, not facts. Before anything rests on a hit, open the file at the lines shown with the Read tool

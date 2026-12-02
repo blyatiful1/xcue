@@ -7,6 +7,8 @@ const path = require('path');
 const config = require('./config');
 
 const MAX_BYTES = 10 * 1024 * 1024;
+// A rotation takes milliseconds; a marker this old was left by a process that died while rotating.
+const ROTATE_STALE_MS = 60 * 1000;
 const MAX_MESSAGE = 2000;
 const ERROR_FILE = 'xcue.log';
 const POINTER_FILE = 'pointers.jsonl';
@@ -28,11 +30,49 @@ function pointerFile(home) {
   return path.join(logsDir(home), POINTER_FILE);
 }
 
+function sizeOf(file) {
+  try { return fs.statSync(file).size; } catch { return 0; }
+}
+
+// Takes the rotation marker, or false when another process holds it. A marker left by a process that died while
+// rotating is removed once it is older than ROTATE_STALE_MS, and the marker is tried once more.
+function takeMarker(marker) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.closeSync(fs.openSync(marker, 'wx'));
+      return true;
+    } catch (e) {
+      // Anything but EEXIST (a marker being deleted on Windows answers EPERM) also means: do not rotate now.
+      if (e.code !== 'EEXIST' || attempt > 0) return false;
+    }
+    let age = 0;
+    try { age = Date.now() - fs.statSync(marker).mtimeMs; } catch { /* just removed by its holder */ }
+    if (age <= ROTATE_STALE_MS) return false;
+    try { fs.unlinkSync(marker); } catch { return false; }
+  }
+  return false;
+}
+
+// Two processes that both saw the file past the limit would both rename it, and the second rename would put the
+// first one's fresh, small file over the rotated one. Only the holder of an exclusive marker rotates, after checking
+// the size again; a process that finds the marker appends to the file as it is.
+function rotate(file) {
+  const marker = file + '.rotating';
+  if (!takeMarker(marker)) return;
+  try {
+    // Another process may have rotated between this one's size check and its marker.
+    if (sizeOf(file) > MAX_BYTES) fs.renameSync(file, file + '.1');
+  } catch {
+    // On Windows a reader without delete sharing makes the rename fail: the line still goes in, and a later append
+    // rotates.
+  } finally {
+    try { fs.unlinkSync(marker); } catch { /* a stale-marker sweep took it */ }
+  }
+}
+
 function append(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  let size = 0;
-  try { size = fs.statSync(file).size; } catch { /* no file yet */ }
-  if (size > MAX_BYTES) fs.renameSync(file, file + '.1');
+  if (sizeOf(file) > MAX_BYTES) rotate(file);
   fs.appendFileSync(file, text);
 }
 
@@ -116,5 +156,5 @@ function readErrors(home, sinceMs) {
 }
 
 module.exports = {
-  MAX_BYTES, isDry, logsDir, errorFile, pointerFile, error, pointer, readPointers, readErrors,
+  MAX_BYTES, ROTATE_STALE_MS, isDry, logsDir, errorFile, pointerFile, error, pointer, readPointers, readErrors,
 };

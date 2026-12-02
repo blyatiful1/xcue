@@ -1,6 +1,6 @@
 {
   "name": "xcue",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Claude Code plugin: pointers into your local Markdown docs, from a local full-text index.",
   "license": "MIT",
   "private": true,

@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const config = require('../scripts/lib/config');
 const seen = require('../scripts/lib/seen');
@@ -25,13 +26,13 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 test('load gives a fresh state when there is no file', () => {
   const st = seen.load(cfg.indexDir, 'abc-123');
   assert.deepEqual(st, {
-    v: 1, session: 'abc-123', epoch: 0, chars: 0, pointers: [], offset: 0,
+    v: 1, session: 'abc-123', epoch: 0, chars: 0, pointers: [], prompts: [], salt: null, offset: 0, scanSkipped: 0,
     touched: {}, skills: {}, reported: {}, updated: null,
   });
 });
@@ -41,7 +42,9 @@ test('save and load round-trip', () => {
   st.epoch = 2;
   st.chars = 140;
   st.pointers.push('notes/A.md:1-20');
+  seen.addPrompt(st, seen.promptKey('a prompt', seen.saltOf(st)));
   st.offset = 12345;
+  st.scanSkipped = 4096;
   st.touched['/abs/a.md'] = 1700000000000;
   st.skills.release = { path: '/p/.claude/skills/release/SKILL.md', ms: 1700000000001 };
   st.reported['/abs/a.md'] = 1700000000500;
@@ -92,6 +95,7 @@ test('a corrupt or foreign file gives a fresh state, and bad fields are dropped'
   fs.writeFileSync(file, JSON.stringify({
     v: 1, session: 's3', epoch: -1, chars: 'x', pointers: ['a:1-2', 7], offset: 1.5,
     touched: { '/a': 5, '/b': 'no' }, skills: { ok: { path: '/s', ms: 3 }, bad: { ms: 1 } }, reported: [],
+    prompts: ['0123456789abcdef', 'the prompt text', 5, '0123456789ABCDEF'], scanSkipped: -3, salt: 'ab'.repeat(16),
   }));
   const st = seen.load(cfg.indexDir, 's3');
   assert.equal(st.epoch, 0);
@@ -101,6 +105,9 @@ test('a corrupt or foreign file gives a fresh state, and bad fields are dropped'
   assert.deepEqual(st.touched, { '/a': 5 });
   assert.deepEqual(st.skills, { ok: { path: '/s', ms: 3 } });
   assert.deepEqual(st.reported, {});
+  // Only hashes are kept: a stray string could be prompt text.
+  assert.deepEqual(st.prompts, ['0123456789abcdef']);
+  assert.equal(st.scanSkipped, 0);
 });
 
 test('XCUE_DRY makes save a no-op', () => {
@@ -112,17 +119,24 @@ test('XCUE_DRY makes save a no-op', () => {
   assert.equal(seen.cleanup(cfg.indexDir, 0), 0);
 });
 
-test('newEpoch bumps the epoch and resets pointers and characters, keeping the scan state', () => {
+test('newEpoch bumps the epoch and resets pointers, prompts and characters, keeping the scan state', () => {
   const st = seen.load(cfg.indexDir, 's4');
   st.pointers = ['a:1-2'];
   st.chars = 300;
   st.offset = 77;
+  st.scanSkipped = 9;
   st.touched['/x'] = 1;
+  const salt = seen.saltOf(st);
+  seen.addPrompt(st, seen.promptKey('check the build', salt));
   assert.equal(seen.newEpoch(st), st);
+  // The salt belongs to the session: a repeat in the next epoch has the same key.
+  assert.equal(st.salt, salt);
   assert.equal(st.epoch, 1);
   assert.deepEqual(st.pointers, []);
+  assert.deepEqual(st.prompts, []);
   assert.equal(st.chars, 0);
   assert.equal(st.offset, 77);
+  assert.equal(st.scanSkipped, 9);
   assert.deepEqual(st.touched, { '/x': 1 });
   seen.newEpoch(st);
   assert.equal(st.epoch, 2);

@@ -6,6 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
+const { linkDir, linkFile, rmTree } = require('./portable');
 
 const LIB = path.join(__dirname, '..', 'scripts', 'lib');
 
@@ -56,7 +57,7 @@ test.before(() => {
 });
 
 test.after(() => {
-  fs.rmSync(base, { recursive: true, force: true });
+  rmTree(base);
 });
 
 // walk-1: ls-tree paths are relative to the repository's top folder, and deny checks <repo>/<rel>.
@@ -93,14 +94,17 @@ test('walk-1: a git source names the top folder of its repository and a commit',
 });
 
 // walk-2: libuv's readdir reports every Windows reparse point as a link; lstat reports only real links as links.
-test('walk-2: an entry readdir calls a link and lstat a file or folder is walked (Windows reparse points)', () => {
-  const root = path.join(base, 'w2');
+// A fixture: local.md, cloud.md and cloud-dir/inner.md, with cloud.md and cloud-dir reported as links by readdir.
+function reparseFixture(root) {
   put(path.join(root, 'local.md'));
   put(path.join(root, 'cloud.md'));
   put(path.join(root, 'cloud-dir', 'inner.md'));
-  fs.symlinkSync(path.join(root, 'local.md'), path.join(root, 'link.md'), 'file');
-  fs.symlinkSync(path.join(root, 'cloud-dir'), path.join(root, 'link-dir'), 'junction');
-  // What libuv returns for a OneDrive placeholder or a deduplicated file: a link-typed dirent.
+  return root;
+}
+
+// Walks root (and asks resolveFile about each of names) while readdir reports cloud.md and cloud-dir as links, as
+// libuv does for a OneDrive placeholder or a deduplicated file.
+function walkAsWindows(root, names) {
   const reparse = new Set(['cloud.md', 'cloud-dir']);
   const asLink = (name) => ({
     name, isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false,
@@ -114,16 +118,33 @@ test('walk-2: an entry readdir calls a link and lstat a file or folder is walked
   };
   try {
     const cfg = norm({ sources: [{ name: 'n', kind: 'dir', root, recursive: true }] });
-    const stats = {};
-    const entries = walk.walkSources(cfg, deny.makeDeny(cfg), stats);
-    // Real links stay unfollowed.
-    assert.deepEqual(rels(entries), ['cloud-dir/inner.md', 'cloud.md', 'local.md']);
-    // resolveFile (post-edit) agrees with the walk, so the next pass does not delete what post-edit indexed.
-    assert.ok(walk.resolveFile(cfg, path.join(root, 'cloud.md'), deny.makeDeny(cfg)));
-    assert.equal(walk.resolveFile(cfg, path.join(root, 'link.md'), deny.makeDeny(cfg)), null);
+    const entries = walk.walkSources(cfg, deny.makeDeny(cfg), {});
+    const resolved = names.map((n) => walk.resolveFile(cfg, path.join(root, ...n.split('/')), deny.makeDeny(cfg)));
+    return { entries, resolved };
   } finally {
     fs.readdirSync = orig;
   }
+}
+
+test('walk-2: an entry readdir calls a link and lstat a file or folder is walked (Windows reparse points)', () => {
+  const root = reparseFixture(path.join(base, 'w2'));
+  linkDir(path.join(root, 'cloud-dir'), path.join(root, 'link-dir'));
+  const { entries, resolved } = walkAsWindows(root, ['cloud.md', 'link-dir/inner.md']);
+  // A real folder link (a junction on Windows) stays unfollowed.
+  assert.deepEqual(rels(entries), ['cloud-dir/inner.md', 'cloud.md', 'local.md']);
+  // resolveFile (post-edit) agrees with the walk, so the next pass does not delete what post-edit indexed.
+  assert.ok(resolved[0]);
+  assert.equal(resolved[1], null);
+});
+
+// The file-link half of walk-2 on its own, so a machine that cannot make file links skips only this (finding 6).
+test('walk-2: a real file link stays unfollowed among reparse points', (t) => {
+  const root = reparseFixture(path.join(base, 'w2-file'));
+  if (!linkFile(t, path.join(root, 'local.md'), path.join(root, 'link.md'))) return;
+  const { entries, resolved } = walkAsWindows(root, ['cloud.md', 'link.md']);
+  assert.deepEqual(rels(entries), ['cloud-dir/inner.md', 'cloud.md', 'local.md']);
+  assert.ok(resolved[0]);
+  assert.equal(resolved[1], null);
 });
 
 // walk-3: Windows simulated in a child process (path.win32, process.platform 'win32', a case-insensitive fs).
@@ -307,7 +328,9 @@ test('walk-7: a value of the wrong type is a config error, never thrown, and the
   assert.deepEqual(cfg.sources, []);
   assert.equal(cfg.indexDir, config.resolvePath('~/.xcue/index'));
   assert.deepEqual(cfg.limits, { maxFilesPerSource: 200000, maxDepth: 32 });
-  assert.deepEqual(cfg.compact, { changedSinceRead: true, maxPaths: 5, skillCut: true, skillCutChars: 20000 });
+  assert.deepEqual(cfg.compact, {
+    changedSinceRead: true, maxPaths: 5, skillCut: true, skillCutChars: 20000, maxSkillCuts: 5,
+  });
   assert.equal(cfg.hook.notifications, 'off');
   assert.equal(cfg.hook.typo, false);
   assert.equal(cfg.hook.ab, false);
@@ -372,15 +395,16 @@ test('walk-10 and D2: includeDirs that has no effect is a warning, not an error'
   assert.deepEqual(config.normalize(config.TEMPLATE, home).warnings, []);
 });
 
-test('walk-11: $CLAUDE_CONFIG_DIR/projects is always denied, as ~/.claude/projects is', () => {
+// Since 0.1.1 the memory folders in it pass (owner finding 1); the session data beside them stays denied.
+test('walk-11: $CLAUDE_CONFIG_DIR/projects is always denied but for its memory folders, as ~/.claude/projects is', () => {
   const ccfg = path.join(base, 'ccfg');
   const old = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = ccfg;
   try {
     const d = deny.makeDeny(norm({}));
-    assert.equal(d.check(path.join(ccfg, 'projects', '-home-me-app', 'memory', 'MEMORY.md'), 'MEMORY.md', false),
-      'always');
-    assert.equal(d.check(path.join(ccfg, 'projects'), '', true), 'always');
+    assert.equal(d.check(path.join(ccfg, 'projects', '-home-me-app', 'memory', 'MEMORY.md'), 'MEMORY.md', false), null);
+    assert.equal(d.check(path.join(ccfg, 'projects', '-home-me-app', 's1', 'a.md'), 'a.md', false), 'always');
+    assert.equal(d.check(path.join(ccfg, 'projects'), '', false), 'always');
     assert.equal(d.check(path.join(os.homedir(), '.claude', 'projects', 'x', 'a.md'), 'a.md', false), 'always');
     assert.equal(d.check(path.join(ccfg, 'CLAUDE.md'), 'CLAUDE.md', false), null);
   } finally {

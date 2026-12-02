@@ -12,6 +12,8 @@ const indexer = require('./indexer');
 const pointer = require('./pointer');
 const hookio = require('./hookio');
 const config = require('./config');
+const seen = require('./seen');
+const dates = require('./dates');
 
 const K_MAIN = 8;
 const K_SHORT = 3;
@@ -381,28 +383,53 @@ function queuedRecord(obj, session, agent) {
   const raw = typeof a.prompt === 'string' ? a.prompt : userText({ content: a.prompt });
   const text = raw === null ? null : typedText(raw);
   if (text === null) return null;
-  return { prompt: text, session, agent, cwd: typeof obj.cwd === 'string' ? obj.cwd : null, epoch: null };
+  return {
+    prompt: text, session, agent, cwd: typeof obj.cwd === 'string' ? obj.cwd : null, epoch: null,
+    time: timeOf(obj.timestamp), scheduled: false,
+  };
 }
 
-// One parsed line: {boundary, session} | {prompt, session, agent, cwd, epoch?} | null.
+// A scheduled task's fire (checked in Claude Code 2.1.334): its prompt row is a meta row that carries wakeupSource
+// ('schedule_wakeup' or 'loop_wakeup'), scheduledTaskId and turnOrigin 'scheduled'. UserPromptSubmit runs for it
+// with the task's prompt as is, and its hook input has no field that tells it from a typed prompt, so the hook
+// searches it; the dry run must too.
+function isScheduledRow(obj) {
+  return (typeof obj.wakeupSource === 'string' && obj.wakeupSource !== '')
+    || (typeof obj.scheduledTaskId === 'string' && obj.scheduledTaskId !== '') || obj.turnOrigin === 'scheduled';
+}
+
+// ms of an ISO time (or of ms given as a number), else null.
+function timeOf(v) {
+  const ms = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+// One parsed line: {boundary, session} | {prompt, session, agent, cwd, epoch, time, scheduled} | null. time is the
+// prompt's ms (null when unknown); scheduled marks a scheduled task's fire, which the transcript tells apart.
 function recordOf(obj, fallbackSession) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
   if (typeof obj.prompt === 'string') {
     return {
       prompt: obj.prompt, session: obj.session_id ? String(obj.session_id) : fallbackSession,
       agent: obj.agent_id ? String(obj.agent_id) : null, cwd: typeof obj.cwd === 'string' ? obj.cwd : null,
-      epoch: Number.isInteger(obj.epoch) ? obj.epoch : null,
+      epoch: Number.isInteger(obj.epoch) ? obj.epoch : null, time: timeOf(obj.timestamp ?? obj.time),
+      scheduled: obj.scheduled === true,
     };
   }
   const session = obj.sessionId ? String(obj.sessionId) : fallbackSession;
   const agent = obj.agentId ? String(obj.agentId) : obj.isSidechain ? 'sidechain' : null;
   if (obj.type === 'system' && obj.subtype === 'compact_boundary') return { boundary: true, session, agent };
   if (obj.type === 'attachment') return queuedRecord(obj, session, agent);
-  if (obj.type !== 'user' || obj.isMeta || obj.isCompactSummary) return null;
+  if (obj.type !== 'user' || obj.isCompactSummary) return null;
+  const scheduled = isScheduledRow(obj);
+  if (obj.isMeta && !scheduled) return null;
   const raw = userText(obj.message);
   const text = raw === null ? null : typedText(raw);
   if (text === null) return null;
-  return { prompt: text, session, agent, cwd: typeof obj.cwd === 'string' ? obj.cwd : null, epoch: null };
+  return {
+    prompt: text, session, agent, cwd: typeof obj.cwd === 'string' ? obj.cwd : null, epoch: null,
+    time: timeOf(obj.timestamp), scheduled,
+  };
 }
 
 function firstLine(file) {
@@ -425,13 +452,13 @@ function isJsonl(file) {
   }
 }
 
-// Appends {prompt, key, cwd, agent} to out; a session's epoch goes up at each compact_boundary.
+// Appends {prompt, key, cwd, agent, time, scheduled} to out; a session's epoch goes up at each compact_boundary.
 function readPromptFile(file, out, stats) {
   const fallback = path.basename(file).replace(/\.[^.]*$/, '') || 'prompts';
   if (!isJsonl(file)) {
     for (const b of readLines(file)) {
       const text = b.toString('utf8').replace(/\r$/, '').trim();
-      if (text) out.push({ prompt: text, key: file + '\0' + 0, cwd: null, agent: null });
+      if (text) out.push({ prompt: text, key: file + '\0' + 0, cwd: null, agent: null, time: null, scheduled: false });
     }
     return;
   }
@@ -453,7 +480,10 @@ function readPromptFile(file, out, stats) {
       continue;
     }
     const epoch = rec.epoch !== null ? rec.epoch : epochs.get(who) || 0;
-    out.push({ prompt: rec.prompt, key: who + '\0' + epoch, cwd: rec.cwd, agent: rec.agent });
+    out.push({
+      prompt: rec.prompt, key: who + '\0' + epoch, cwd: rec.cwd, agent: rec.agent, time: rec.time,
+      scheduled: rec.scheduled,
+    });
   }
 }
 
@@ -530,21 +560,57 @@ function measureHookProcess(cfg, prompts, opts) {
   return { ...spread(times), failures, spoke, inScope };
 }
 
+// The local-time stored date of a hit's doc ("YYYY-MM-DD" or "YYYY-MM-DD HH:MM"): the chunk's date, else the
+// file's modified time (git: the commit time).
+function docDate(hit) {
+  if (hit.date) return dates.comparable(hit.date);
+  return Number.isFinite(hit.mtimeMs) && hit.mtimeMs > 0 ? dates.comparable(dates.fmtMs(hit.mtimeMs)) : '';
+}
+
+// The dry run uses today's index, so it can point at a doc written after the prompt (finding E12). A date-only doc
+// date counts as 00:00 of its day (section 5.4), so a doc dated the prompt's own day never counts as later.
+function isLater(hit, promptMs) {
+  const d = docDate(hit);
+  return !!d && promptMs !== null && d > dates.comparable(dates.fmtMs(promptMs));
+}
+
+// The hook's choice for one prompt, counting into later the pointers on docs dated after the prompt. With
+// beforePrompt those hits are dropped first, so the next hits take their slots; later then counts the pointers that
+// were replaced.
+function sayBefore(cfg, res, ep, p, cwd, beforePrompt, later) {
+  const plain = speak(cfg, res, ep, p.cwd || cwd);
+  if (!Number.isFinite(p.time)) return plain;
+  const n = plain.silent ? 0 : plain.hits.filter((h) => isLater(h, p.time)).length;
+  later.pointers += n;
+  if (n) later.prompts++;
+  if (!beforePrompt || res.silent) return plain;
+  const kept = res.hits.filter((h) => !isLater(h, p.time));
+  if (kept.length === res.hits.length) return plain;
+  return speak(cfg, { ...res, hits: kept, silent: kept.length ? null : 'no-hits' }, ep, p.cwd || cwd);
+}
+
+// opts: {cwd, hookSample, hookScript, beforePrompt}. beforePrompt drops hits on docs dated after their prompt, so
+// the next hit takes the slot and the run approximates the index as it was.
 function runPrompts(cfg, file, opts = {}) {
   const abs = path.resolve(String(file));
   const { files, prompts, stats } = collectPrompts(abs);
   const cwd = opts.cwd || process.cwd();
+  const beforePrompt = opts.beforePrompt === true;
   const db = openIndex(cfg);
   const epochs = new Map();
   const byKind = {};
   const silent = {};
   const scope = { in: 0, out: 0, unknown: 0 };
+  const later = { pointers: 0, prompts: 0, undated: 0, dropped: beforePrompt };
   const latencies = [];
   const searched = [];
   try {
     for (const p of prompts) {
       const kind = hookio.classify({ prompt: p.prompt, agent_id: p.agent || undefined }, cfg);
-      const k = byKind[kind] || (byKind[kind] = { prompts: 0, spoke: 0, pointers: 0, chars: 0 });
+      // The hook cannot tell a scheduled fire from a typed prompt and searches it as one; the transcript can, so the
+      // report counts it apart.
+      const shown = kind === 'prompt' && p.scheduled ? 'scheduled' : kind;
+      const k = byKind[shown] || (byKind[shown] = { prompts: 0, spoke: 0, pointers: 0, chars: 0 });
       k.prompts++;
       if (kind !== 'prompt') continue;
       // The hook stops at once outside every scope; a prompt with no known cwd counts as in scope.
@@ -556,11 +622,20 @@ function runPrompts(cfg, file, opts = {}) {
         continue;
       }
       let ep = epochs.get(p.key);
-      if (!ep) epochs.set(p.key, (ep = { pointers: new Set(), chars: 0 }));
+      // Each epoch has its own salt, as each session has in the hook; the keys stay in memory.
+      if (!ep) epochs.set(p.key, (ep = { pointers: new Set(), chars: 0, prompts: new Set(), salt: seen.saltOf({}) }));
+      // The hook's repeat rule: a prompt already searched this epoch is silent before any query.
+      const pk = seen.promptKey(p.prompt, ep.salt);
+      if (ep.prompts.has(pk)) {
+        silent.repeat = (silent.repeat || 0) + 1;
+        continue;
+      }
+      ep.prompts.add(pk);
       searched.push(p);
+      if (p.time === null || p.time === undefined) later.undated++;
       const t0 = process.hrtime.bigint();
       const res = query.search(db, cfg, p.prompt, { mode: 'hook' });
-      const said = speak(cfg, res, ep, p.cwd || cwd);
+      const said = sayBefore(cfg, res, ep, p, cwd, beforePrompt, later);
       latencies.push(sinceStart(t0));
       if (said.silent) {
         silent[said.silent] = (silent[said.silent] || 0) + 1;
@@ -588,6 +663,7 @@ function runPrompts(cfg, file, opts = {}) {
     byKind,
     silent,
     scope,
+    later,
     charsPerEpoch: { epochs: perEpoch.length, p50: pct(perEpoch, 50), max: maxOf(perEpoch) },
     latencyMs: spread(latencies),
     hookProcessMs: measureHookProcess(cfg, searched, opts),
@@ -638,6 +714,16 @@ function formatPrompts(rep) {
   }).join('; ') : 'none'));
   out.push(`silent: ${counts(rep.silent)}`);
   out.push(`cwd in scope: ${rep.scope.in}, out of scope: ${rep.scope.out}, unknown: ${rep.scope.unknown}`);
+  const lt = rep.later;
+  if (lt) {
+    const given = kinds.reduce((n, k) => n + rep.byKind[k].pointers, 0);
+    const undated = lt.undated ? `; ${lt.undated} searched prompts have no time and were not checked` : '';
+    out.push(lt.dropped
+      ? `docs dated after their prompt: ${lt.pointers} pointers on ${lt.prompts} prompts dropped (--before-prompt), `
+        + `the next hits took their slots${undated}`
+      : `docs dated after their prompt: ${lt.pointers} of ${given} pointers, on ${lt.prompts} prompts${undated}`
+        + (lt.pointers ? ' (--before-prompt drops them)' : ''));
+  }
   const c = rep.charsPerEpoch;
   out.push(`chars per epoch: p50 ${num(c.p50)}, max ${num(c.max)} (${c.epochs} epochs)`);
   const l = rep.latencyMs;

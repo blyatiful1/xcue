@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync, execFileSync } = require('child_process');
+const { native, rx, rmTree } = require('./portable');
 
 const SCRIPTS = path.join(__dirname, '..', 'scripts');
 const CLI = path.join(SCRIPTS, 'xcue.js');
@@ -34,7 +35,10 @@ function setMtime(file, ms) {
 }
 
 function env(extra = {}) {
-  const e = { ...process.env, XCUE_HOME: fx.home, HOME: fx.base, USERPROFILE: fx.base, ...extra };
+  // XCUE_DOCTOR_CLAUDE=off: a doctor run here would start no claude process (owner finding 7).
+  const e = {
+    ...process.env, XCUE_HOME: fx.home, HOME: fx.base, USERPROFILE: fx.base, XCUE_DOCTOR_CLAUDE: 'off', ...extra,
+  };
   for (const k of ['XCUE', 'NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'CLAUDE_CONFIG_DIR']) delete e[k];
   if (!extra.XCUE_DRY) delete e.XCUE_DRY;
   return e;
@@ -180,8 +184,14 @@ test.before(() => {
 });
 
 test.after(() => {
-  fs.rmSync(fx.base, { recursive: true, force: true });
+  rmTree(fx.base);
 });
+
+// A RegExp for a file pointer '<rel>:<first>-<last>' (or for its start, with open) as this platform prints it:
+// notes\A.md on Windows (pointer.docDisplay). Git pointers keep '/' and never go through this.
+function pointerRx(rel, open = false) {
+  return new RegExp(`^${rx(native(rel))}:${open ? '' : '\\d+-\\d+$'}`);
+}
 
 function listFiles(dir) {
   const out = [];
@@ -219,24 +229,24 @@ test('index the fixture with the CLI', () => {
 test('the prompt hook points at the right lines of each kind of doc', () => {
   // Markdown: the section holding the rule.
   let items = pointers(prompt('what is the frobnicator quota per tenant?'));
-  assert.match(items[0], /^notes\/RULINGS-0\.9\.0\.md:\d+-\d+$/);
+  assert.match(items[0], pointerRx('notes/RULINGS-0.9.0.md'));
   assert.match(linesOf(items[0]), /frobnicator quota is 40 requests/);
 
   // A log entry: exactly the entry's lines, continuation included.
   const journal = path.join(fx.notes, 'JOURNAL.md');
   const at = lineNo(journal, 'lantern cache');
   items = pointers(prompt('why did we decide on the lantern cache?'));
-  assert.equal(items[0], `notes/JOURNAL.md:${at}-${at + 1}`);
+  assert.equal(items[0], `${native('notes/JOURNAL.md')}:${at}-${at + 1}`);
 
   // A list item with its indented line.
   const status = path.join(fx.notes, 'STATUS-APP.md');
   const item = lineNo(status, 'walrus importer');
   items = pointers(prompt('is the walrus importer still blocked'));
-  assert.equal(items[0], `notes/STATUS-APP.md:${item}-${item + 1}`);
+  assert.equal(items[0], `${native('notes/STATUS-APP.md')}:${item}-${item + 1}`);
 
   // A script header; its body is not indexed.
   items = pointers(prompt('how do I push the narwhal service?'));
-  assert.equal(items[0], 'tools/deploy.sh:1-3');
+  assert.equal(items[0], `${native('tools/deploy.sh')}:1-3`);
   assert.equal(prompt('scriptbodyword'), null);
 
   // A git doc: absolute repo, ref and relpath.
@@ -255,7 +265,7 @@ test('the prompt hook points at the right lines of each kind of doc', () => {
   const log = fs.readFileSync(path.join(fx.home, 'logs', 'pointers.jsonl'), 'utf8');
   const recs = log.trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(recs.length, 10);
-  assert.deepEqual(recs.map((r) => r.silent), [null, null, null, null, 'no-hits', null, 'no-rare', 'seen',
+  assert.deepEqual(recs.map((r) => r.silent), [null, null, null, null, 'no-hits', null, 'no-rare', 'repeat',
     'skip-notification', 'skip-slash']);
   for (const w of ['frobnicator', 'lantern', 'walrus', 'narwhal', 'pelican', 'scriptbodyword', 'tenant']) {
     assert.ok(!log.includes(w), w);
@@ -275,7 +285,7 @@ test('an edit through the post-edit hook is found by the next query', () => {
   assert.ok(!fs.existsSync(path.join(fx.indexDir, 'pending')) || fs.readFileSync(path.join(fx.indexDir, 'pending'), 'utf8') === '');
 
   const items = pointers(prompt('ocelot archive retention', { XCUE_DRY: '1' }));
-  assert.match(items[0], /^notes\/HOWTO-ROTATE\.md:\d+-\d+$/);
+  assert.match(items[0], pointerRx('notes/HOWTO-ROTATE.md'));
   assert.match(linesOf(items[0]), /The ocelot archive keeps 90 days\./);
 
   // find reads heading and snippet live from the file.
@@ -294,7 +304,7 @@ test('an edit through the post-edit hook is found by the next query', () => {
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /, 1 indexed, 1 appended, /);
   const at = lineNo(path.join(fx.notes, 'JOURNAL.md'), 'heron dashboard');
-  assert.deepEqual(pointers(prompt('is the heron dashboard live?')), [`notes/JOURNAL.md:${at}-${at}`]);
+  assert.deepEqual(pointers(prompt('is the heron dashboard live?')), [`${native('notes/JOURNAL.md')}:${at}-${at}`]);
 });
 
 test('a compact SessionStart names the docs read before that changed since, and the cut skill', () => {
@@ -325,7 +335,8 @@ test('a compact SessionStart names the docs read before that changed since, and 
   const header = `Base directory for this skill: ${path.dirname(fx.skill)}\n\n`;
   const first = text.slice(0, 20000 - 100 - header.length - 200).split('\n').length;
   const last = text.split('\n').length - 1;
-  assert.equal(line, `${CHANGED}notes/FACTS-RUNTIME.md · .claude/skills/ops/SKILL.md:${first}-${last} (cut from your copy)`);
+  const skill = native('.claude/skills/ops/SKILL.md');
+  assert.equal(line, `${CHANGED}${native('notes/FACTS-RUNTIME.md')} · ${skill}:${first}-${last} (cut from your copy)`);
 
   const after = require('../scripts/lib/seen').load(fx.indexDir, SESSION);
   assert.equal(after.epoch, before.epoch + 1);
@@ -334,10 +345,10 @@ test('a compact SessionStart names the docs read before that changed since, and 
 
   // A new epoch: a pointer given before the compaction may be given once more.
   const items = pointers(prompt('what is the frobnicator quota per tenant?'));
-  assert.match(items[0], /^notes\/RULINGS-0\.9\.0\.md:/);
+  assert.match(items[0], pointerRx('notes/RULINGS-0.9.0.md', true));
 
   // Nothing changed since: the next compaction names only the cut skill, which every compaction cuts again.
   assert.equal(hook(START, {
     session_id: SESSION, transcript_path: fx.transcript, cwd: fx.proj, hook_event_name: 'SessionStart', source: 'compact',
-  }), `xcue cut from your copy: .claude/skills/ops/SKILL.md:${first}-${last}`);
+  }), `xcue cut from your copy: ${skill}:${first}-${last}`);
 });

@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { rmTree } = require('./portable');
 
 let base;
 let home;
@@ -28,6 +29,19 @@ function write(rel, text) {
   const f = path.join(repo, ...rel.split('/'));
   fs.mkdirSync(path.dirname(f), { recursive: true });
   fs.writeFileSync(f, text);
+}
+
+// Puts a file into the index by git plumbing only: the content goes into the object store and the name into the
+// index, and nothing is written to the checkout. Windows cannot hold a newline in a file name, nor make a symlink
+// without a privilege, so those two fixture files exist only in the commits; the code under test reads commits, so
+// the -z parsing of such names is still tested on every platform (owner finding 6). core.protectNTFS (on by default
+// in Git for Windows) refuses a control character in an index path because it could not be checked out; nothing is
+// checked out here. skip-worktree keeps the file that is not on disk out of git status.
+function stage(name, content, mode = '100644') {
+  const sha = execFileSync('git', ['-C', repo, 'hash-object', '-w', '--stdin'], { input: content, encoding: 'utf8' })
+    .trim();
+  g(['-c', 'core.protectNTFS=false', 'update-index', '--add', '--cacheinfo', `${mode},${sha},${name}`]);
+  g(['-c', 'core.protectNTFS=false', 'update-index', '--skip-worktree', '--', name]);
 }
 
 function commitAt(iso, msg) {
@@ -57,7 +71,7 @@ test.before(() => {
 
   execFileSync('git', ['-c', 'init.defaultBranch=main', 'init', '-q', repo]);
   write('a b.md', 'first\n');
-  write(NL_NAME, 'newline name\n');
+  stage(NL_NAME, 'newline name\n');
   write(UNI_NAME, 'unicode name\n');
   write('docs/guide.md', 'guide\n');
   write('docs/tool.sh', '#!/bin/sh\n# usage\n');
@@ -68,7 +82,8 @@ test.before(() => {
   commitAt('2026-01-01T00:00:00Z', 'one');
   g(['tag', 'v1']);
   write('a b.md', 'first\nsecond\n');
-  fs.symlinkSync('a b.md', path.join(repo, 'link.md'));
+  // A symlink as git stores one: mode 120000, the target as the blob.
+  stage('link.md', 'a b.md', '120000');
   commitAt('2026-02-01T00:00:00Z', 'two');
   g(['commit', '-q', '--allow-empty', '-m', 'empty'], { GIT_COMMITTER_DATE: '2026-03-01T00:00:00Z' });
   headBefore = g(['rev-parse', 'HEAD']).trim();
@@ -76,11 +91,16 @@ test.before(() => {
 });
 
 test.after(() => {
-  // Nothing the module ran changed the checkout.
-  assert.equal(g(['rev-parse', 'HEAD']).trim(), headBefore);
-  assert.equal(g(['status', '--porcelain', '-z']), statusBefore);
-  assert.equal(statusBefore, '');
-  fs.rmSync(base, { recursive: true, force: true });
+  try {
+    // Nothing the module ran changed the checkout (checked when the fixture was made at all).
+    if (headBefore !== undefined) {
+      assert.equal(g(['rev-parse', 'HEAD']).trim(), headBefore);
+      assert.equal(g(['status', '--porcelain', '-z']), statusBefore);
+      assert.equal(statusBefore, '');
+    }
+  } finally {
+    if (base) rmTree(base);
+  }
 });
 
 function blobOf(ref, rel) {
@@ -93,6 +113,8 @@ test('lsTree lists blobs with -z, unusual names intact', () => {
   for (const p of ['a b.md', NL_NAME, UNI_NAME, 'docs/guide.md', 'docs/tool.sh', 'node_modules/pkg/README.md']) {
     assert.ok(byPath.has(p), JSON.stringify(p));
   }
+  // The names were read from the commit: neither the newline name nor the link is in the checkout.
+  assert.deepEqual(fs.readdirSync(repo).filter((n) => n.includes('\n') || n === 'link.md'), []);
   const ab = byPath.get('a b.md');
   assert.equal(ab.blob, blobOf('HEAD', 'a b.md'));
   // ls-tree runs without -l: a size would make git read every blob (and fetch each one in a partial clone).

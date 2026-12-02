@@ -139,7 +139,10 @@ function anyMatch(globs, rel) {
 }
 
 // Entries of one git source. Files are deny-checked as <repo>/<rel>; a denied folder is counted once, as in a walk.
+// As for a dir root, the rules on absolute paths are tested on the repo's real spelling too, so a repo reached through
+// a link or junction in a parent folder cannot reach an always-denied folder under another name.
 function gitEntries(src, deny, stats) {
+  const check = require('./walk').checkerFor(deny, src.repo);
   const s = stats || {};
   if (!s.denied) s.denied = {};
   if (!s.files) s.files = {};
@@ -152,7 +155,7 @@ function gitEntries(src, deny, stats) {
       const dir = rel.slice(0, at);
       let rule = folderRule.get(dir);
       if (rule === undefined) {
-        rule = deny.check(path.join(src.repo, dir), dir, true);
+        rule = check(path.join(src.repo, dir), dir, true);
         folderRule.set(dir, rule);
         if (rule) count(rule);
       }
@@ -169,7 +172,7 @@ function gitEntries(src, deny, stats) {
     if (deniedFolder(rel)) continue;
     const included = anyMatch(src.include, rel);
     if (!included && !anyMatch(src.headers, rel)) continue;
-    const rule = deny.check(path.join(src.repo, rel), rel, false);
+    const rule = check(path.join(src.repo, rel), rel, false);
     if (rule) { count(rule); continue; }
     out.push({
       source: effectiveSource(src, rel), sourceName: src.name, kind: 'git', repo: src.repo, ref, rel,

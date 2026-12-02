@@ -8,6 +8,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync, execFileSync } = require('child_process');
+const { linkDir, linkFile, native, rx, rmTree } = require('./portable');
 
 const ROOT = path.join(__dirname, '..');
 const CLI = path.join(ROOT, 'scripts', 'xcue.js');
@@ -42,7 +43,10 @@ function setup(t, opts = {}) {
     return f;
   };
   env.run = (args, o = {}) => {
-    const childEnv = { ...process.env, XCUE_HOME: env.home, HOME: env.user, USERPROFILE: env.user, TZ: 'UTC' };
+    // XCUE_DOCTOR_CLAUDE=off: a doctor run here starts no claude process (owner finding 7).
+    const childEnv = {
+      ...process.env, XCUE_HOME: env.home, HOME: env.user, USERPROFILE: env.user, TZ: 'UTC', XCUE_DOCTOR_CLAUDE: 'off',
+    };
     for (const k of ['XCUE', 'XCUE_DRY', 'XCUE_DEBUG', 'CLAUDE_CONFIG_DIR']) delete childEnv[k];
     const r = spawnSync(process.execPath, ['--no-warnings', CLI, ...args], {
       cwd: o.cwd || base, env: childEnv, encoding: 'utf8', timeout: 60000,
@@ -51,7 +55,7 @@ function setup(t, opts = {}) {
     if (lines[lines.length - 1] === '') lines.pop();
     return { code: r.status, out: r.stdout, err: r.stderr, lines };
   };
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.after(() => rmTree(base));
   return env;
 }
 
@@ -67,11 +71,13 @@ test('cli-1: index --full --limit-files is a usage error and keeps every doc', (
   assert.match(r.err, /--limit-files/);
   const f = env.run(['find', 'wombat5']);
   assert.equal(f.code, 0);
-  assert.match(f.lines[0], /^1\. notes\/NOTE-3\.md:/);
+  // find shows a file pointer with this platform's separators (notes\NOTE-3.md on Windows).
+  const first = new RegExp(`^1\\. ${rx(native('notes/NOTE-3.md'))}:`);
+  assert.match(f.lines[0], first);
   // --changed with a limit stays a trial run that keeps unseen docs.
   const limited = env.run(['index', '--limit-files', '1']);
   assert.equal(limited.code, 0, limited.err);
-  assert.match(env.run(['find', 'wombat5']).lines[0], /^1\. notes\/NOTE-3\.md:/);
+  assert.match(env.run(['find', 'wombat5']).lines[0], first);
 });
 
 // ---- cli-9: a bare command name must not be looked up in the current folder on Windows ----
@@ -120,13 +126,13 @@ test('cli-5: verify exits 1 when an indexed doc cannot be read, and names a fail
   fs.mkdirSync(a);
   const d = env.run(['verify']);
   assert.equal(d.code, 1, d.out);
-  assert.match(d.out, /^not checked {2}notes\/NOTES-A\.md: /m);
+  assert.match(d.out, new RegExp(`^not checked {2}${rx(native('notes/NOTES-A.md'))}: `, 'm'));
   fs.rmdirSync(a);
 
   // A file that is simply gone is still not a failure: nothing of it is left on disk to check.
   const gone = env.run(['verify']);
   assert.equal(gone.code, 0, gone.out);
-  assert.match(gone.out, /not checked {2}notes\/NOTES-A\.md: gone/);
+  assert.match(gone.out, new RegExp(`not checked {2}${rx(native('notes/NOTES-A.md'))}: gone`));
 });
 
 // ---- cli-12: a failing background pass must leave a line in xcue.log ----
@@ -212,15 +218,16 @@ test('cli-13: doctor lists each record and header rule with its matches, and war
   assert.match(r.out, /^warn {2}log rule records\[2\] "TYPO-NAME\.md": no file matched$/m);
   assert.match(r.out, /^-- {4}header rule source "tools" "\*\.sh": 1 files$/m);
   assert.match(r.out, /^-- {4}header rule source "tools" "\*\.ps1": no file matched$/m);
-  assert.ok(r.out.includes(`        notes/JOURNAL.md\n`), r.out);
-  assert.ok(r.out.includes('        tools/deploy.sh\n'), r.out);
+  assert.ok(r.out.includes(`        ${native('notes/JOURNAL.md')}\n`), r.out);
+  assert.ok(r.out.includes(`        ${native('tools/deploy.sh')}\n`), r.out);
 });
 
 // ---- cli-7: front matter must be plain YAML ----
 
 test('cli-7: skill front matter values that start with a YAML indicator are quoted', () => {
   for (const name of ['find', 'index', 'doctor']) {
-    const text = fs.readFileSync(path.join(ROOT, 'skills', name, 'SKILL.md'), 'utf8');
+    // Line ends set here, not taken from the checkout: git on Windows may check the file out with CRLF (finding 6).
+    const text = fs.readFileSync(path.join(ROOT, 'skills', name, 'SKILL.md'), 'utf8').replace(/\r\n/g, '\n');
     const m = /^---\n([\s\S]*?)\n---\n/.exec(text);
     assert.ok(m, `${name}: front matter`);
     for (const line of m[1].split('\n')) {
@@ -257,19 +264,24 @@ test('D2: doctor prints each config warning as a warn line, never FAIL', (t) => 
 
 // ---- D4: a source root that is a link is named with its target ----
 
-test('D4: doctor warns about a dir root or file source that is a symlink, with its target', (t) => {
-  const env = setup(t);
+// A real folder holding NOTES-X.md, for the D4 links to point at.
+function linkTarget(env) {
   const real = path.join(env.base, 'real-notes');
   fs.mkdirSync(real);
   fs.writeFileSync(path.join(real, 'NOTES-X.md'), '# X\n\nx\n');
+  return real;
+}
+
+// The folder link is a junction on Windows (no privilege needed there) and a plain symlink elsewhere; the file link
+// is a test of its own, so a machine that cannot make one skips only that (owner finding 6).
+test('D4: doctor warns about a dir root that is a symlink or junction, with its target', (t) => {
+  const env = setup(t);
+  const real = linkTarget(env);
   const link = path.join(env.base, 'linked-notes');
-  fs.symlinkSync(real, link, 'dir');
-  const fileLink = path.join(env.base, 'CLAUDE-LINK.md');
-  fs.symlinkSync(path.join(real, 'NOTES-X.md'), fileLink, 'file');
+  linkDir(real, link);
   env.writeConfig({
     sources: [
       { name: 'linked', kind: 'dir', root: link, recursive: true },
-      { name: 'one', kind: 'file', path: fileLink },
       { name: 'notes', kind: 'dir', root: env.notes, recursive: true },
     ],
   });
@@ -279,9 +291,6 @@ test('D4: doctor warns about a dir root or file source that is a symlink, with i
   assert.match(dirLine, /^warn {2}/);
   assert.ok(dirLine.includes(link) && dirLine.includes(real), dirLine);
   assert.match(dirLine, /not followed.*configure the target path instead/);
-  const fileLine = r.lines.find((l) => l.includes('source "one"'));
-  assert.match(fileLine, /^warn {2}/);
-  assert.ok(fileLine.includes(path.join(real, 'NOTES-X.md')), fileLine);
   assert.match(r.out, /^ok {4}source "notes" \(dir\): /m);
 
   // A dangling link still gets its own line, and doctor does not throw.
@@ -289,6 +298,26 @@ test('D4: doctor warns about a dir root or file source that is a symlink, with i
   const d = env.run(['doctor']);
   assert.match(d.out, /^warn {2}source "linked" \(dir\): .*symlink/m);
   assert.match(d.lines[d.lines.length - 1], /^\d+ problems, \d+ warnings$/);
+});
+
+test('D4: doctor warns about a file source that is a symlink, with its target', (t) => {
+  const env = setup(t);
+  const real = linkTarget(env);
+  const fileLink = path.join(env.base, 'CLAUDE-LINK.md');
+  if (!linkFile(t, path.join(real, 'NOTES-X.md'), fileLink)) return;
+  env.writeConfig({
+    sources: [
+      { name: 'one', kind: 'file', path: fileLink },
+      { name: 'notes', kind: 'dir', root: env.notes, recursive: true },
+    ],
+  });
+  const r = env.run(['doctor']);
+  const fileLine = r.lines.find((l) => l.includes('source "one"'));
+  assert.ok(fileLine, r.out);
+  assert.match(fileLine, /^warn {2}/);
+  assert.ok(fileLine.includes(fileLink) && fileLine.includes(path.join(real, 'NOTES-X.md')), fileLine);
+  assert.match(fileLine, /not followed.*configure the target path instead/);
+  assert.match(r.out, /^ok {4}source "notes" \(dir\): /m);
 });
 
 // ---- eval (cli-2, cli-3, cli-11, D9) ----
@@ -335,7 +364,7 @@ function evalSetup(t) {
   t.after(() => {
     if (before === undefined) delete process.env.XCUE_HOME;
     else process.env.XCUE_HOME = before;
-    fs.rmSync(base, { recursive: true, force: true });
+    rmTree(base);
   });
   return e;
 }
@@ -443,8 +472,13 @@ test('cli-11: on win32 an excluded path in another letter case is still excluded
     const plain = evl.evaluate(e.cfg, db, q, { exclude: spec.toLowerCase() });
     const win = asWin32(() => evl.evaluate(e.cfg, db, q, { exclude: spec.toLowerCase() }));
     assert.ok(win.rows[0].top.every((p) => !p.includes('SPEC-ENGINE.md')), win.rows[0].top.join(' ; '));
-    // On Linux the two paths are different files, so nothing is excluded.
-    assert.ok(plain.rows[0].top.some((p) => p.includes('SPEC-ENGINE.md')));
+    if (process.platform === 'win32') {
+      // On Windows the stub changes nothing: the two spellings name one file, so the plain run excludes it too.
+      assert.ok(plain.rows[0].top.every((p) => !p.includes('SPEC-ENGINE.md')), plain.rows[0].top.join(' ; '));
+    } else {
+      // Elsewhere the two paths are different files, so nothing is excluded.
+      assert.ok(plain.rows[0].top.some((p) => p.includes('SPEC-ENGINE.md')));
+    }
   } finally {
     db.close();
   }

@@ -15,6 +15,7 @@ const query = require('../scripts/lib/query');
 const evalLib = require('../scripts/lib/eval');
 const hookio = require('../scripts/lib/hookio');
 const seen = require('../scripts/lib/seen');
+const { requireOption, rmTree, native, rx } = require('./portable');
 
 delete process.env.XCUE_DRY;
 delete process.env.XCUE;
@@ -91,7 +92,7 @@ function setup(t, patch = {}) {
   env.run = (script, input, extra = {}) => {
     const e = { ...process.env, XCUE_HOME: home, HOME: base, USERPROFILE: base, XCUE_TEST_SPY: env.spyFile };
     for (const k of ['XCUE', 'XCUE_DRY', 'NODE_TEST_CONTEXT', 'CLAUDE_CONFIG_DIR']) delete e[k];
-    e.NODE_OPTIONS = `--require "${spyJs}"`;
+    e.NODE_OPTIONS = requireOption(spyJs);
     Object.assign(e, extra);
     const t0 = Date.now();
     const r = spawnSync(process.execPath, ['--no-warnings', script], {
@@ -115,7 +116,7 @@ function setup(t, patch = {}) {
   env.spy = () => readLines(env.spyFile).map((l) => JSON.parse(l));
   env.hookSpy = (r) => env.spy().find((s) => s.pid === r.pid && s.ev === 'exit');
   env.state = (id = 'sess-1') => seen.load(env.indexDir, id);
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.after(() => rmTree(base));
   return env;
 }
 
@@ -162,7 +163,7 @@ test('prompt: one line of at most 3 relative pointers, exact JSON shape', (t) =>
   const items = itemsOf(line);
   assert.equal(items.length, 3);
   assert.ok(line.length <= 500);
-  for (const it of items) assert.match(it, /^notes\/ZAN-[1-5]\.md:\d+-\d+$/);
+  for (const it of items) assert.match(it, new RegExp(`^${rx(native('notes/ZAN-'))}[1-5]\\.md:\\d+-\\d+$`));
   assert.equal(new Set(items).size, 3);
   // The pointer log: one record, counts only, the pointers with doc, lines and rank.
   const recs = env.pointerLog();
@@ -208,10 +209,12 @@ test('prompt: at most 500 characters; an item that does not fit is not given and
   const first = itemsOf(line);
   assert.equal(first.length, 2);
   assert.deepEqual(env.state().pointers, first.map((it) => path.join(env.proj, it)));
-  const second = itemsOf(contextOf(env.prompt('pelicanword')));
+  // Other words for the same doc: the same prompt again would be a repeat.
+  const second = itemsOf(contextOf(env.prompt('pelicanword again')));
   assert.equal(second.length, 1);
   assert.ok(!first.includes(second[0]));
-  silent(env.prompt('pelicanword'));
+  silent(env.prompt('pelicanword once more'));
+  assert.equal(env.pointerLog().at(-1).silent, 'seen');
 });
 
 test('prompt: the same rules as eval.speak, so xcue eval --prompts predicts the hook', (t) => {
@@ -247,8 +250,9 @@ test('prompt: skipped kinds print nothing, log a skip and never load SQLite', (t
   }
   assert.deepEqual(env.pointerLog().map((rec) => rec.silent), cases.map((c) => c[0]));
   for (const rec of env.pointerLog()) assert.deepEqual(rec.pointers, []);
-  // A path that starts with a slash is a typed prompt, not a command.
-  const r = env.prompt(`${path.join(env.notes, 'ZAN-1.md')} zanzibar`);
+  // A path that starts with a slash is a typed prompt, not a command. Written out, not taken from the temp folder: a
+  // Windows temp path starts with a drive letter, and a long one crowds the word out of the prompt's search forms.
+  const r = env.prompt('/notes/ZAN-1.md zanzibar');
   assert.ok(contextOf(r).startsWith(PREFIX));
   assert.equal(env.hookSpy(r).sqlite, true);
 });
@@ -264,7 +268,7 @@ test('prompt: out of scope prints nothing, logs nothing and never loads SQLite',
   const env = setup(t);
   fiveDocs(env);
   env.pass();
-  fs.rmSync(env.logs, { recursive: true, force: true });
+  rmTree(env.logs);
   const r = env.prompt('zanzibar procedure', { cwd: env.outside });
   silent(r);
   assert.equal(fs.existsSync(env.logs), false);
@@ -286,7 +290,7 @@ test('prompt: silence without rare forms, without forms and without hits', (t) =
   assert.deepEqual(env.pointerLog().map((r) => r.silent), ['no-rare', 'no-forms', 'no-hits']);
   // A rare form next to a common one speaks, and only hits holding the rare form are shown.
   const items = itemsOf(contextOf(env.prompt('commonword zanzibar')));
-  assert.deepEqual(items, ['notes/Z.md:1-3']);
+  assert.deepEqual(items, [native('notes/Z.md:1-3')]);
 });
 
 test('prompt: no repeats within an epoch; a compact SessionStart allows them again', (t) => {
@@ -294,19 +298,23 @@ test('prompt: no repeats within an epoch; a compact SessionStart allows them aga
   fiveDocs(env);
   env.pass();
   const first = itemsOf(contextOf(env.prompt('zanzibar')));
-  // The two docs not given yet come next, then silence.
-  const second = itemsOf(contextOf(env.prompt('zanzibar')));
+  // The same prompt again is a repeat: silent before any search (section 2.4).
+  silent(env.prompt('  zanzibar \n'));
+  assert.equal(env.pointerLog().at(-1).silent, 'repeat');
+  // Other words: the two docs not given yet come next, then silence.
+  const second = itemsOf(contextOf(env.prompt('zanzibar again')));
   assert.equal(second.length, 2);
   for (const it of second) assert.ok(!first.includes(it));
-  silent(env.prompt('zanzibar'));
+  silent(env.prompt('zanzibar once more'));
   assert.equal(env.pointerLog().at(-1).silent, 'seen');
-  // Another session has its own seen-set.
+  // Another session has its own seen-set and its own prompts.
   assert.equal(itemsOf(contextOf(env.prompt('zanzibar', { session_id: 'sess-2' }))).length, 3);
 
   silent(env.start('compact'));
   const st = env.state();
   assert.equal(st.epoch, 1);
   assert.deepEqual(st.pointers, []);
+  assert.deepEqual(st.prompts, []);
   assert.equal(st.chars, 0);
   const again = itemsOf(contextOf(env.prompt('zanzibar')));
   assert.deepEqual(again, first);
@@ -323,13 +331,14 @@ test('prompt: the epoch cap keeps only exact id matches', (t) => {
   assert.ok(line.length >= 60);
   silent(env.prompt('quokka'));
   assert.equal(env.pointerLog().at(-1).silent, 'epoch-cap');
-  assert.deepEqual(itemsOf(contextOf(env.prompt('quokka 4.7.2'))), ['notes/Q2.md:1-3']);
+  assert.deepEqual(itemsOf(contextOf(env.prompt('quokka 4.7.2'))), [native('notes/Q2.md:1-3')]);
   // Over the cap and nothing exact left: silent again.
-  silent(env.prompt('quokka 4.7.2'));
+  silent(env.prompt('quokka 4.7.2 again'));
   assert.equal(env.pointerLog().at(-1).silent, 'epoch-cap');
   // A new epoch lifts the cap.
   silent(env.start('clear'));
-  assert.deepEqual(itemsOf(contextOf(env.prompt('quokka'))).sort(), ['notes/Q1.md:1-3', 'notes/Q2.md:1-3']);
+  assert.deepEqual(itemsOf(contextOf(env.prompt('quokka'))).sort(),
+    [native('notes/Q1.md:1-3'), native('notes/Q2.md:1-3')]);
 });
 
 test('prompt: the pointer log never holds prompt words', (t) => {
@@ -378,7 +387,7 @@ test('prompt: XCUE_DRY prints but writes nothing (the eval dry run)', (t) => {
   const env = setup(t);
   fiveDocs(env);
   env.pass();
-  fs.rmSync(env.logs, { recursive: true, force: true });
+  rmTree(env.logs);
   const r = env.prompt('zanzibar', { session_id: 'xcue-eval-0' }, { XCUE_DRY: '1' });
   assert.equal(itemsOf(contextOf(r)).length, 3);
   assert.equal(fs.existsSync(env.logs), false);
@@ -392,7 +401,7 @@ test('prompt: a missing index is a logged silence; a broken config one error lin
   assert.deepEqual(env.errorLog(), []);
 
   env.writeConfig('{"scopes": [broken');
-  fs.rmSync(env.logs, { recursive: true, force: true });
+  rmTree(env.logs);
   silent(env.prompt('zanzibar'));
   const errs = env.errorLog();
   assert.equal(errs.length, 1);
@@ -404,7 +413,7 @@ test('hooks: XCUE=off prints and writes nothing; no config writes nothing', (t) 
   const env = setup(t);
   fiveDocs(env);
   env.pass();
-  fs.rmSync(env.logs, { recursive: true, force: true });
+  rmTree(env.logs);
   const f = env.note('ZAN-1.md', '# Zan 1\n\nchanged text\n');
   for (const r of [
     env.prompt('zanzibar', {}, { XCUE: 'off' }),
@@ -493,11 +502,11 @@ test('compact: changed since read is reported once per change; skills over the c
   const raw = skillLines.join('\r\n') + '\r\n';
   const header = `Base directory for this skill: ${skillDir}\n\n`;
   const first = raw.slice(0, 20000 - 100 - header.length - 200).split('\n').length;
-  const cut = `.claude/skills/ops/SKILL.md:${first}-800`;
+  const cut = `${native('.claude/skills/ops/SKILL.md')}:${first}-800`;
 
   const r1 = env.start('compact', { transcript_path: tr });
   const line1 = contextOf(r1, 'SessionStart');
-  assert.equal(line1, `xcue changed since you read them: notes/A.md · ${cut} (cut from your copy)`);
+  assert.equal(line1, `xcue changed since you read them: ${native('notes/A.md')} · ${cut} (cut from your copy)`);
   const st1 = env.state();
   assert.equal(st1.epoch, 1);
   assert.equal(st1.chars, line1.length);
@@ -509,7 +518,8 @@ test('compact: changed since read is reported once per change; skills over the c
   assert.equal(rec1.silent, null);
   assert.equal(rec1.chars, line1.length);
   assert.deepEqual(rec1.pointers.map((p) => [p.path, p.type, p.lines, p.rank]),
-    [['notes/A.md', 'changed', undefined, 1], ['.claude/skills/ops/SKILL.md', 'cut', `${first}-800`, 2]]);
+    [[native('notes/A.md'), 'changed', undefined, 1],
+      [native('.claude/skills/ops/SKILL.md'), 'cut', `${first}-800`, 2]]);
 
   // The next compaction: A is not reported again; the skill copy is cut again.
   const line2 = contextOf(env.start('compact', { transcript_path: tr }), 'SessionStart');
@@ -521,7 +531,7 @@ test('compact: changed since read is reported once per change; skills over the c
   const later = new Date(Date.now() + 5000);
   fs.utimesSync(a, later, later);
   const line3 = contextOf(env.start('compact', { transcript_path: tr }), 'SessionStart');
-  assert.ok(line3.startsWith('xcue changed since you read them: notes/A.md · '));
+  assert.ok(line3.startsWith(`xcue changed since you read them: ${native('notes/A.md')} · `));
 });
 
 test('compact: no candidates prints nothing; maxPaths and the options are honoured', (t) => {
@@ -545,10 +555,10 @@ test('compact: no candidates prints nothing; maxPaths and the options are honour
   });
   // Newest change first, at most two.
   const line = contextOf(env.start('compact', { transcript_path: tr }), 'SessionStart');
-  assert.equal(line, 'xcue changed since you read them: notes/D3.md · notes/D2.md');
+  assert.equal(line, `xcue changed since you read them: ${native('notes/D3.md')} · ${native('notes/D2.md')}`);
   // The third is still unreported and comes at the next compaction.
   assert.equal(contextOf(env.start('compact', { transcript_path: tr }), 'SessionStart'),
-    'xcue changed since you read them: notes/D1.md');
+    `xcue changed since you read them: ${native('notes/D1.md')}`);
 
   // A subagent's SessionStart does nothing.
   const before = env.state();
@@ -568,9 +578,9 @@ test('compact: the off arm computes and logs but prints nothing', (t) => {
   silent(env.start('compact', { transcript_path: tr, session_id: off }));
   const rec = env.pointerLog().at(-1);
   assert.equal(rec.arm, 'off');
-  assert.deepEqual(rec.pointers.map((p) => p.path), ['notes/A.md']);
+  assert.deepEqual(rec.pointers.map((p) => p.path), [native('notes/A.md')]);
   assert.equal(rec.chars, 0);
-  assert.equal(rec.wouldChars, 'xcue changed since you read them: notes/A.md'.length);
+  assert.equal(rec.wouldChars, `xcue changed since you read them: ${native('notes/A.md')}`.length);
   assert.ok(env.state(off).reported[a] > 0);
 });
 
@@ -619,7 +629,7 @@ test('startup: the background pass returns at once and runs detached', (t) => {
   const pass = passExit();
   assert.deepEqual(pass.argv.slice(1), ['index', '--changed', '--quiet']);
   assert.ok(indexer.lastPassMs(env.indexDir) > 0);
-  assert.ok(contextOf(env.prompt('flamingoquartz', { session_id: 's9' })).includes('notes/ZAN-1.md'));
+  assert.ok(contextOf(env.prompt('flamingoquartz', { session_id: 's9' })).includes(native('notes/ZAN-1.md')));
 });
 
 test('startup: no background pass while the lock is held or after a recent pass', (t) => {
@@ -661,11 +671,12 @@ test('post-edit: an edited .md is reindexed, so the next prompt finds new words'
   // A subagent's edit counts too.
   const r = env.edit(f, { agent_id: 'agent-3' });
   silent(r);
-  assert.deepEqual(itemsOf(contextOf(env.prompt('flamingoquartz', { session_id: 's2' }))), ['notes/EDIT.md:1-3']);
+  assert.deepEqual(itemsOf(contextOf(env.prompt('flamingoquartz', { session_id: 's2' }))),
+    [native('notes/EDIT.md:1-3')]);
   // A new file by Write, with a path relative to the cwd.
   env.note('NEW.md', '# New\n\nmarmosetword\n');
   silent(env.edit('notes/NEW.md', { tool_name: 'Write' }));
-  assert.deepEqual(itemsOf(contextOf(env.prompt('marmosetword', { session_id: 's3' }))), ['notes/NEW.md:1-3']);
+  assert.deepEqual(itemsOf(contextOf(env.prompt('marmosetword', { session_id: 's3' }))), [native('notes/NEW.md:1-3')]);
   assert.deepEqual(env.errorLog(), []);
 });
 
@@ -711,7 +722,7 @@ test('post-edit: a script with a headers glob is reindexed', (t) => {
   env.pass();
   fs.writeFileSync(sh, '#!/bin/sh\n# deploy: usage with capybaraflag\necho hi\n');
   silent(env.edit(sh));
-  assert.deepEqual(itemsOf(contextOf(env.prompt('capybaraflag'))), ['tools/deploy.sh:1-2']);
+  assert.deepEqual(itemsOf(contextOf(env.prompt('capybaraflag'))), [native('tools/deploy.sh:1-2')]);
 });
 
 test('post-edit: a busy index queues the path in pending', (t) => {
@@ -733,7 +744,7 @@ test('post-edit: a busy index queues the path in pending', (t) => {
   assert.deepEqual(env.errorLog(), []);
   // The next pass drains it.
   env.pass();
-  assert.deepEqual(itemsOf(contextOf(env.prompt('wombatword'))), ['notes/A.md:1-3']);
+  assert.deepEqual(itemsOf(contextOf(env.prompt('wombatword'))), [native('notes/A.md:1-3')]);
 });
 
 test('hooks.json and plugin.json', () => {
@@ -769,7 +780,7 @@ test('pointer line numbers are plain integers', (t) => {
   env.pass();
   const items = itemsOf(contextOf(env.prompt('tapirword')));
   assert.equal(items.length, 1);
-  assert.match(items[0], /^notes\/BIG\.md:\d+-\d+$/);
+  assert.match(items[0], new RegExp(`^${rx(native('notes/BIG.md'))}:\\d+-\\d+$`));
   const [a, b] = items[0].split(':')[1].split('-').map(Number);
   assert.ok(a > 1000 && b >= a);
 });

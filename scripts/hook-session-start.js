@@ -1,6 +1,6 @@
 'use strict';
-// SessionStart (sections 2.2, 5.8 item 2, 6.5). startup, resume, clear: start a background index pass unless one
-// is running or one ended less than 10 minutes ago; clear also starts a new epoch. compact: start a new epoch and
+// SessionStart (sections 2.2, 5.8 item 2, 6.5). startup, resume, clear, compact: start a background index pass unless
+// one is running or one ended less than 10 minutes ago; clear also starts a new epoch. compact: start a new epoch and
 // point at indexed docs the session read that changed since, and at the part of long skills cut from its copy.
 
 const fs = require('fs');
@@ -21,7 +21,7 @@ function elapsedMs() {
   return Math.round(performance.now());
 }
 
-// ---- startup, resume, clear ----
+// ---- the background pass (startup, resume, clear, compact) ----
 
 function startPass(cfg, log) {
   if (log.isDry()) return false;
@@ -37,6 +37,27 @@ function startPass(cfg, log) {
   child.on('error', (e) => log.error(cfg.xcueHome, HOOK, e));
   child.unref();
   return true;
+}
+
+// ---- Claude Code's projects folder ----
+
+// Records the projects folder Claude Code uses, as its own environment names it ($CLAUDE_CONFIG_DIR, else ~/.claude)
+// and as the transcript path shows it (<projects>/<project>/<session>.jsonl), so a pass run without Claude Code's
+// CLAUDE_CONFIG_DIR (a shell, a scheduled run) keeps that folder's session data out as well (deny.recordProjects).
+// Most session starts only read the small record.
+function recordProjects(cfg, input) {
+  const log = require('./lib/log');
+  if (log.isDry()) return;
+  try {
+    const deny = require('./lib/deny');
+    const folders = [deny.claudeProjects()];
+    const tp = input.transcript_path;
+    const projects = typeof tp === 'string' && tp ? path.dirname(path.dirname(path.resolve(tp))) : '';
+    if (projects && path.basename(projects).toLowerCase() === 'projects') folders.push(projects);
+    deny.recordProjects(cfg.xcueHome, folders);
+  } catch (e) {
+    log.error(cfg.xcueHome, HOOK, e);
+  }
 }
 
 // ---- compact ----
@@ -123,6 +144,10 @@ function skillCuts(cfg, state, skip) {
   return out.sort((a, b) => b.ms - a.ms);
 }
 
+function cap(n) {
+  return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
+}
+
 function itemText(it, display, withSuffix) {
   if (it.type === 'changed') return display;
   return `${display}:${String(it.first)}-${String(it.last)}${withSuffix ? ' (cut from your copy)' : ''}`;
@@ -137,7 +162,11 @@ function compact(cfg, input, cwd, hookio, log) {
   // The new epoch must start even when the scan or the index fails.
   if (typeof input.transcript_path === 'string' && input.transcript_path) {
     try {
-      require('./lib/transcript').scan(input.transcript_path, state, { cwd });
+      const transcript = require('./lib/transcript');
+      // Only paths a pass could index are kept: never a denied one (finding 11).
+      // The eval question sets are always denied, as in the indexer (indexer loads no SQLite by itself).
+      const always = require('./lib/indexer').evalSets(cfg);
+      transcript.scan(input.transcript_path, state, { cwd, keep: transcript.keeper(cfg, { always }) });
     } catch (e) {
       log.error(cfg.xcueHome, HOOK, e);
     }
@@ -150,7 +179,8 @@ function compact(cfg, input, cwd, hookio, log) {
   try {
     const changed = cfg.compact.changedSinceRead ? changedDocs(cfg, state) : [];
     const cuts = cfg.compact.skillCut ? skillCuts(cfg, state, new Set(changed.map((c) => c.path))) : [];
-    items = changed.concat(cuts).slice(0, Math.max(0, Math.floor(cfg.compact.maxPaths)));
+    // Each kind has its own cap, so many changed docs never crowd out the cut skills, nor these the docs.
+    items = changed.slice(0, cap(cfg.compact.maxPaths)).concat(cuts.slice(0, cap(cfg.compact.maxSkillCuts)));
   } catch (e) {
     log.error(cfg.xcueHome, HOOK, e);
   }
@@ -175,6 +205,8 @@ function compact(cfg, input, cwd, hookio, log) {
       })),
       // The off arm of an A/B run prints nothing, so it injects 0 characters (wouldChars: what the line would be).
       chars: line && arm === 'on' ? line.length : 0, ...(line && arm !== 'on' ? { wouldChars: line.length } : {}),
+      // The first scan of a transcript over 64 MB read only its end: reads in the bytes before are no candidates.
+      ...(state.scanSkipped > 0 ? { scanSkipped: state.scanSkipped } : {}),
       ms: 0, arm, event: 'compact', cwd,
     },
   };
@@ -188,6 +220,8 @@ async function main() {
   const cfg = config.load();
   if (!cfg) return;
   if (input.agent_id) return;
+  // Before the scope check: the folder is the same for every session of this Claude Code, in scope or not.
+  recordProjects(cfg, input);
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   if (!config.inScope(cfg, cwd)) return;
   const log = require('./lib/log');
@@ -199,6 +233,10 @@ async function main() {
     if (out.line && out.arm === 'on') await hookio.emit('SessionStart', out.line);
     out.rec.ms = elapsedMs();
     log.pointer(cfg.xcueHome, out.rec);
+    // A session that runs for weeks starts few sessions but compacts often: compaction also starts the pass, so files
+    // written by shell commands or other processes are found within one epoch (finding 3). Started last, after the
+    // epoch is saved and the line is out, so the compaction output never waits on it.
+    startPass(cfg, log);
     return;
   }
   if (source !== 'startup' && source !== 'resume' && source !== 'clear') return;

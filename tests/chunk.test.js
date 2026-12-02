@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const chunk = require('../scripts/lib/chunk');
 const config = require('../scripts/lib/config');
@@ -23,7 +24,7 @@ beforeEach(() => {
 
 afterEach(() => {
   if (savedHome === undefined) delete process.env.XCUE_HOME; else process.env.XCUE_HOME = savedHome;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 const blocksOf = (text) => chunk.parseBlocks(chunk.splitLines(text)).blocks.map((b) => [b.type, b.start, b.end]);

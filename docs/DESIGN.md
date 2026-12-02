@@ -1,10 +1,13 @@
 # xcue design
 
-Status: design, revision 2, 2 Dec 2026. Nothing is built yet. Written for the agent that creates the repository.
+Status: design, revision 2, 2 Dec 2026, built as xcue 0.1.0; revision 2.1 (below) is built as 0.1.1. Written for
+the agent that creates the repository.
 Points still open are in section 12. Unless stated otherwise, "measured" means run on Node 22.23 with SQLite 3.54.1
 on Linux (4 cores, warm file cache), and "checked in Claude Code" means read in the code of Claude Code 2.1.334.
 Appendix B summarises the field evidence this revision draws on. That evidence comes from one long-running
 orchestrator session: weeks long, compacted many times, with many subagents.
+
+Revision 2.1, 2 Dec 2026: changes after the 0.1.0 test on the owner's PC (see CHANGELOG 0.1.1).
 
 ## 1. What xcue is
 
@@ -89,13 +92,16 @@ xcue changed since you read them: skills/release/SKILL.md · notes/RULINGS-0.9.0
   - So for a skill file longer than `compact.skillCutChars` (20,000), xcue also points at the lines after the cut:
     `skills/ops/SKILL.md:412-1180 (cut from your copy)`.
   - Check the cut size against the Claude Code version at build time.
-- **Limits:** at most 5 paths. The output counts against the epoch cap. Nothing is printed when no candidate is
-  found.
+- **Limits:** at most 5 changed docs (`compact.maxPaths`) and, separately, 5 cut skills (`compact.maxSkillCuts`).
+  The output counts against the epoch cap. Nothing is printed when no candidate is found.
 
 ### 2.3 Explicit search (/xcue:find)
 
 `xcue find <words>` gives a person or an agent ranked hits with their heading and a 600-character snippet. Both are
-read live from the file, not from the index, and e-mail masking is applied on output. The last line is always "Hits
+read live from the file, not from the index, and e-mail masking is applied on output. What is read live is also
+scanned for secrets (the patterns of section 5.6 on the hit's whole line range): a snippet with a match is printed as
+`[snippet withheld: secret in lines a-b]`, a heading as `[heading withheld: secret]`, and the hit keeps its pointer.
+Every hit shown is checked for changes first, whatever its size (section 5.8). The last line is always "Hits
 are pointers, not facts: open the file at the lines shown before anything rests on them."
 
 Options as in the reference: `--exact`, `-k` (default 8), `--since YYYY-MM-DD`, `--path <part>`, `--source <name>`,
@@ -117,7 +123,7 @@ wake-ups and 34 came from the person.
 | Input has `agent_id` (a subagent) | Skip. Each agent already starts with about 71,000 tokens; its brief names its files; agents re-read files they have anyway. |
 | Text contains `<task-notification>`, or starts with a tag in `hook.skipTags` | Skip (`hook.notifications: "off"`, the default). Notifications are long result texts, and an any-word query on them matches most of the corpus. |
 | Starts with `/` (a slash command) | Skip. |
-| Everything else (typed prompts and scheduled wake-ups) | Search. Repeated scheduled prompts have identical text, so the epoch dedupe absorbs them. |
+| Everything else (typed prompts and scheduled wake-ups) | Search, once per epoch. A prompt already searched this epoch (the same text after trimming and collapsing white space) is silent (`repeat`) before any query. The pointer dedupe alone did not absorb repeated scheduled prompts: each fire got the next hits, and an exact id in it passed the epoch cap every time. The session file keeps a 16-hex-character key per prompt (HMAC-SHA256 under a random salt of the session, so keys cannot link sessions), never the text, at most 2,000 per epoch. The hook input of a scheduled fire is that of a typed prompt (checked in 2.1.334: only the transcript row says `scheduled`), so there is no switch to skip them; the first fire in each epoch is searched. |
 
 `hook.skipTags` defaults to `["task-notification"]`; the user can add the wrappers their setup uses.
 
@@ -226,7 +232,7 @@ The config is `<XCUE_HOME>/config.json`. `XCUE_HOME` defaults to `~/.xcue` (`%US
   "hook": { "k": 3, "maxChars": 500, "epochCapChars": 3000, "budget": 300000, "rareDf": 0.01,
             "maxPromptChars": 4000, "notifications": "off", "skipTags": ["task-notification"],
             "typo": false, "ab": false },
-  "compact": { "changedSinceRead": true, "maxPaths": 5, "skillCut": true, "skillCutChars": 20000 }
+  "compact": { "changedSinceRead": true, "maxPaths": 5, "skillCut": true, "skillCutChars": 20000, "maxSkillCuts": 5 }
 }
 ```
 
@@ -237,20 +243,32 @@ The config is `<XCUE_HOME>/config.json`. `XCUE_HOME` defaults to `~/.xcue` (`%US
   - `sourceByName`: gives matching files another source name, which record rules can target;
   - `headers`: script globs whose leading comment block is indexed (section 5.3).
 - **Default deny entries shipped with xcue** (generic only; `useDefaults: false` drops them):
-  - `nameAny`: `*secret*`, `*transcript*`;
+  - `nameAny`: `*secret*`, `*transcript*`, `*sealed*`;
   - `dirNames`: `secrets`, `keys`, `.git`, `node_modules`, `tmp`, `build`, `archive*`, `backup*`;
-  - `fileNames`: `.env*`, `*.pem`, `*.key`, `*token*`, `*credential*`, `rclone.conf`, `*.vtt`, `*.srt`.
+  - `fileNames`: `.env*`, `*.pem`, `*.key`, `*token*`, `*credential*`, `rclone.conf`, `*.vtt`, `*.srt`, `.dev.vars`,
+    `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `*.kdbx`, `*.p12`, `*.pfx`, `*.ppk`, `*.jks`, `*.keystore`,
+    `.netrc`, `.pgpass`, `.pypirc`.
 - **Always denied,** whatever the config says:
   - `XCUE_HOME` (config, logs, eval questions, the misses file);
-  - `~/.claude/projects` (session transcripts);
+  - `~/.claude/projects` and `$CLAUDE_CONFIG_DIR/projects` (session transcripts and all other session data), except
+    their memory folders. Below such a folder only `<project>/memory` and what is under it is indexed, minus `.jsonl`
+    files, `memory/logs`, `memory/sessions`, `memory/proposals` (reserved by Claude Code) and names starting with a
+    dot. `memory/team` (team memory) is included. `deny.allow` cannot lift the rest. The other deny rules, the secret
+    scan and e-mail masking apply inside memory as everywhere. A process without Claude Code's `CLAUDE_CONFIG_DIR` (a
+    shell, a scheduled run) also denies the projects folders the SessionStart hook recorded from Claude Code's
+    environment;
   - any file named in `xcue eval` as a question set.
 
   Question sets hold questions word for word next to their answers and would outrank real hits.
+
+  Always-denied folders are matched by their configured spelling and by their real one (links, junctions, 8.3
+  names). Paths are compared with `.` and `..` resolved, `\\?\` prefixes and trailing dots and spaces folded.
 - The README recommends denying answer keys of blind reviews and big data folders up front.
 
 ### 5.2 Walk and deny
 
-- Normalise every path first: lower case, `/` as separator, no doubled or trailing slash.
+- Normalise every path first: lower case, `/` as separator, no doubled or trailing slash, `.` and `..` resolved,
+  `\\?\` and `\\.\` prefixes removed, and trailing dots and spaces dropped from each segment (Windows ignores them).
 - Rule order:
   - `nameAny` is tested on every segment, folders and the file;
   - `dirNames` on every folder;
@@ -405,10 +423,19 @@ Examples after the changes:
 
   ```
   -----BEGIN [A-Z ]*PRIVATE KEY-----      ghp_[A-Za-z0-9]{36}            github_pat_[A-Za-z0-9_]{60,}
-  sk-ant-[A-Za-z0-9_-]{20,}                sk-[A-Za-z0-9]{20,}            AKIA[0-9A-Z]{16}
-  xox[abprs]-[A-Za-z0-9-]{10,}             client_secret["'\s:=]+[A-Za-z0-9_-]{8,}
-  eyJ[A-Za-z0-9_-]{20,}\.                  GOCSPX-[A-Za-z0-9_-]{20,}      AIza[0-9A-Za-z_-]{35}
+  sk-ant-[A-Za-z0-9_-]{20,}                AKIA[0-9A-Z]{16}               xox[abprs]-[A-Za-z0-9-]{10,}
+  sk-((proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})
+  client_secret["'\s:=]+[A-Za-z0-9_-]{8,}  eyJ[A-Za-z0-9_-]{20,}\.        GOCSPX-[A-Za-z0-9_-]{20,}
+  AIza[0-9A-Za-z_-]{35}                    gh[ousr]_[A-Za-z0-9]{36}       [rs]k_(live|test)_[A-Za-z0-9]{16,}
+  RGAPI-<uuid>                             hf_[A-Za-z0-9]{30,}            glpat-[A-Za-z0-9_-]{20,}
+  npm_[A-Za-z0-9]{36}                      xai-[A-Za-z0-9]{20,}           SG\.<22>\.<43>
+  [0-9]{8,10}:AA[A-Za-z0-9_-]{33}          pypi-AgE(IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[A-Za-z0-9_-]{50,}
+  [MNO][TjzD][AEIMQUYcgk][w-z0-5][A-Za-z0-9_-]{19,24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}
   ```
+
+  Every pattern starts at a token boundary (no letter, digit, `_` or `-` before it). The names (github-token,
+  stripe-key, riot-key, huggingface-token, discord-bot-token, gitlab-token, npm-token, pypi-token, sendgrid-key,
+  telegram-bot-token and xai-key next to the first eleven) are stable, because stored secret hits carry them.
 
   `secrets.extra` adds the user's own patterns.
 - **Every pattern must run in linear time,** with no nested quantifiers. A test runs each on a 1 MB adversarial
@@ -485,22 +512,37 @@ chunks. Instead:
   until a full rebuild.
 - **`--full` builds `xcue.db.new` and renames it over the old file when done,** so a search never sees a half-built
   index, and a restart in the middle leaves the old index whole. On Windows the rename fails while a reader has the
-  file open: retry for 5 s, else keep `.new` and swap at the start of the next pass.
+  file open: retry the rename up to 10 times in about 2 s, else keep `.new`, write one `index-swap` line to
+  `xcue.log` and swap at the start of the next pass. An old WAL that still holds a write is never removed, and its
+  frames can never reach the new file.
+- **An index built with other secret patterns is rebuilt.** The index stores a signature of the patterns it was built
+  with (the built-in ones and `secrets.extra`). A changed pass that finds another signature, or none (an index from
+  0.1.0), runs as `--full`. Unchanged docs are not read again, so without this a doc indexed before a pattern existed
+  would keep the chunk it now drops, and only a rebuild leaves no trace of its terms in the FTS segments. A rebuild
+  refused because a source is offline falls back to the changed pass and is tried again at the next one;
+  `--limit-files` keeps a changed pass. `doctor` warns while the signatures differ.
 
 **What keeps the index fresh.** The reference ran nightly, so the most important records, written during the day,
 were not found until the next night.
 1. **PostToolUse on Write, Edit and MultiEdit:** if `tool_input.file_path` is a `.md` file (or matches a `headers`
    glob) inside a source and not denied, that file is reindexed inline, which takes milliseconds. If the DB is busy,
    the path is appended to `<indexDir>/pending` and the hook exits.
-2. **SessionStart (`startup`, `resume`, `clear`):**
+2. **SessionStart (`startup`, `resume`, `clear`, `compact`):**
    - Start a background `xcue index --changed --quiet` with
      `spawn(..., {detached: true, stdio: 'ignore', windowsHide: true}).unref()`. Verify on Windows that the hook
      returns at once and that no window appears.
    - Skip it when one is running or the last pass ended less than 10 minutes ago. The lock file is
-     `<indexDir>/index.lock`, holding pid and start time; it is stale after 2 h or when the pid is gone.
+     `<indexDir>/index.lock`, holding pid, start time and host (on Linux also the pid's start time from /proc). The
+     pass refreshes the lock's mtime at least every 30 s; this heartbeat comes from its loops, since the work is
+     synchronous. The lock is stale when its mtime is over 10 minutes old, when its pid is gone, or on Linux when the
+     pid's start time differs (pid reused). A pass whose lock was taken over (it missed its heartbeats, for example
+     while the computer slept) stops.
+   - On `compact` the pass starts after the new epoch is saved and the compact line is printed: a session that runs
+     for weeks starts few sessions but compacts often.
    - The pass drains `pending` first.
-3. **At query time:** stat the files of the top hits. A file changed since indexing is reindexed inline when it is
-   under 1 MB, and the query runs once more. A file that is gone is removed from the index and its hit dropped.
+3. **At query time:** stat the files of the top hits. A file changed since indexing is reindexed inline, and the
+   query runs once more. The hook reindexes only files under 1 MB (latency); `find` reindexes any size and checks
+   the hits it then shows, for up to 3 rounds. A file that is gone is removed from the index and its hit dropped.
 4. **Optional nightly run:** a cron or Task Scheduler job running `xcue index --changed`, documented in the README
    and never installed by the plugin.
 
@@ -562,7 +604,8 @@ for a version number. So there is no score threshold. The hook stays silent when
 - no form is rare, where rare means `df ≤ max(20, hook.rareDf × number of chunks)` (default 1%);
 - there is no hit, or every hit is already in the seen-set;
 - the epoch cap is reached (section 6.5) and no hit is an exact id match;
-- FTS raises an error. The error is logged, and `doctor` reports the count.
+- FTS raises an error. The error is logged, and `doctor` reports the count;
+- the prompt was already searched this epoch (`repeat`, section 2.4). This is decided before SQLite loads.
 
 When it does speak, it shows only hits that contain at least one rare form. The check is a second MATCH of the rare
 forms restricted to the candidate rowids.
@@ -579,7 +622,9 @@ The file is `<indexDir>/sessions/<session_id>.json`. It holds:
 - the pointers already given this epoch (`path:first-last`);
 - the characters injected this epoch;
 - the epoch number;
-- the transcript byte offset of the compaction scan (section 2.2).
+- the transcript byte offset of the compaction scan (section 2.2), and whether the first scan skipped the start of a
+  transcript over 64 MB (`scanSkipped`, shown in the compact record);
+- the keys of the prompts searched this epoch (section 2.4) and the session's random salt for them.
 
 SessionStart with `compact` or `clear` starts a new epoch: pointers and characters are reset, and the epoch number
 goes up by one. A pointer sent before a compaction is gone from the context afterwards, so it may be sent once more.

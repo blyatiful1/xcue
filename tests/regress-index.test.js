@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
@@ -64,7 +65,7 @@ function setup(t, raw = {}) {
       return [];
     }
   };
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.after(() => rmTree(base));
   return env;
 }
 

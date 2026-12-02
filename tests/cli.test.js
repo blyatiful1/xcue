@@ -7,6 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync, execFileSync } = require('child_process');
+const { native, rx, rmTree } = require('./portable');
 
 const ROOT = path.join(__dirname, '..');
 const CLI = path.join(ROOT, 'scripts', 'xcue.js');
@@ -42,7 +43,10 @@ function setup(t, opts = {}) {
     return f;
   };
   env.run = (args, o = {}) => {
-    const childEnv = { ...process.env, XCUE_HOME: env.home, HOME: env.user, USERPROFILE: env.user, TZ: 'UTC' };
+    // XCUE_DOCTOR_CLAUDE=off: a doctor run here starts no claude process (owner finding 7).
+    const childEnv = {
+      ...process.env, XCUE_HOME: env.home, HOME: env.user, USERPROFILE: env.user, TZ: 'UTC', XCUE_DOCTOR_CLAUDE: 'off',
+    };
     for (const k of ['XCUE', 'XCUE_DRY', 'XCUE_DEBUG', 'CLAUDE_CONFIG_DIR']) delete childEnv[k];
     const r = spawnSync(process.execPath, ['--no-warnings', CLI, ...args], {
       cwd: o.cwd || base, env: childEnv, encoding: 'utf8', timeout: 60000,
@@ -51,7 +55,7 @@ function setup(t, opts = {}) {
     if (lines[lines.length - 1] === '') lines.pop();
     return { code: r.status, out: r.stdout, err: r.stderr, lines };
   };
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.after(() => rmTree(base));
   return env;
 }
 
@@ -174,7 +178,8 @@ test('find: text output, masked snippet, the closing note, --json', (t) => {
 
   const r = env.run(['find', 'zebrafinch', 'ranking']);
   assert.equal(r.code, 0, r.err);
-  assert.match(r.lines[0], new RegExp(`^1\\. notes/${SPEC.replace(/\./g, '\\.')}:\\d+-\\d+$`));
+  // A file pointer has this platform's separators (notes\SPEC-... on Windows).
+  assert.match(r.lines[0], new RegExp(`^1\\. ${rx(native(`notes/${SPEC}`))}:\\d+-\\d+$`));
   assert.ok(r.lines[1].startsWith('   '));
   assert.ok(r.out.includes('[email]'));
   assert.ok(!r.out.includes('someone@example.com'));
@@ -192,7 +197,8 @@ test('find: text output, masked snippet, the closing note, --json', (t) => {
   assert.equal(data.hits.length, 1);
   const hit = data.hits[0];
   assert.equal(hit.rank, 1);
-  assert.match(hit.pointer, /^(notes\/notes\/todo\.md|notes\/2026-11-30\.md):\d+-\d+$/);
+  const either = [native('notes/notes/todo.md'), native('notes/2026-11-30.md')].map(rx).join('|');
+  assert.match(hit.pointer, new RegExp(`^(${either}):\\d+-\\d+$`));
   assert.equal(typeof hit.snippet, 'string');
   assert.ok(hit.snippet.includes('quokka'));
 
@@ -223,7 +229,7 @@ test('verify: a clean index exits 0; a stored doc that is now denied, or a secre
   env.writeConfig({ deny: { fileNames: ['SPEC-*'] } });
   const denied = env.run(['verify']);
   assert.equal(denied.code, 1);
-  assert.ok(denied.lines.includes(`denied  notes/${SPEC}  rule fileNames`), denied.out);
+  assert.ok(denied.lines.includes(`denied  ${native(`notes/${SPEC}`)}  rule fileNames`), denied.out);
   assert.match(denied.out, /1 findings/);
 
   env.writeConfig({ deny: {} });
@@ -231,14 +237,15 @@ test('verify: a clean index exits 0; a stored doc that is now denied, or a secre
   env.write('notes/todo.md', `# Todo\n\n- feed ${token}\n`);
   const secret = env.run(['verify']);
   assert.equal(secret.code, 1);
-  assert.match(secret.out, /^secret {2}notes\/notes\/todo\.md:\d+-\d+ {2}line 3 {2}pattern github-pat$/m);
+  const todoShown = rx(native('notes/notes/todo.md'));
+  assert.match(secret.out, new RegExp(`^secret {2}${todoShown}:\\d+-\\d+ {2}line 3 {2}pattern github-pat$`, 'm'));
   assert.ok(!secret.out.includes(token));
   assert.ok(!secret.out.includes('A1b2C3d4'));
 
   fs.unlinkSync(env.file('notes/todo.md'));
   const gone = env.run(['verify']);
   assert.equal(gone.code, 0);
-  assert.match(gone.out, /not checked {2}notes\/notes\/todo\.md: gone/);
+  assert.match(gone.out, new RegExp(`not checked {2}${todoShown}: gone`));
 });
 
 test('git sources: --list, verify, doctor and find read the ref, not the checkout', (t) => {
@@ -352,15 +359,17 @@ test('doctor runs and exits 0; --names lists weak names only', (t) => {
   assert.match(r.out, /^-- {4}denied in the last pass: /m);
   assert.match(r.out, /^ok {4}FTS errors in the last 7 days: 0/m);
   assert.match(r.out, /skill cut: compact\.skillCutChars 20000/);
+  // The test run starts no claude process (owner finding 7).
+  assert.match(r.out, /^info {2}Claude Code version check skipped \(XCUE_DOCTOR_CLAUDE=off\)$/m);
   assert.match(r.lines[r.lines.length - 1], /^0 problems, \d+ warnings$/);
   assert.ok(!/\d,\d{3}/.test(r.out), 'no locale-formatted numbers');
 
   const n = env.run(['doctor', '--names']);
   assert.equal(n.code, 0, n.err);
   assert.match(n.out, /^weak doc names: 2 of 3 docs/m);
-  assert.match(n.out, /notes\/notes\/todo\.md +generic name in a generic folder/);
-  assert.match(n.out, /notes\/2026-11-30\.md +name is only a date/);
-  assert.ok(!n.out.includes(`notes/${SPEC}`));
+  assert.match(n.out, new RegExp(`${rx(native('notes/notes/todo.md'))} +generic name in a generic folder`));
+  assert.match(n.out, new RegExp(`${rx(native('notes/2026-11-30.md'))} +name is only a date`));
+  assert.ok(!n.out.includes(native(`notes/${SPEC}`)));
   assert.ok(!n.out.includes('sqlite'));
 });
 

@@ -144,7 +144,10 @@ function openBuild(file) {
   const db = new DatabaseSync(file);
   try {
     db.exec('PRAGMA busy_timeout=2000');
-    db.exec('PRAGMA journal_mode=DELETE');
+    // The rollback journal is kept in memory, never as xcue.db.new-journal: a pass resumed after another took its lock
+    // over would otherwise delete that pass's live journal by name at its next commit. Rollback still works, and a
+    // build that crashes is discarded (it has no built_at), so it needs no journal on disk.
+    db.exec('PRAGMA journal_mode=MEMORY');
     db.exec('PRAGMA synchronous=OFF');
     createSchema(db);
   } catch (e) {
@@ -206,53 +209,95 @@ function inRollbackMode(file) {
   }
 }
 
-// Empty the old file's WAL and leave WAL mode, so no -wal or -shm stays behind. When another connection still has
-// the old file open, leaving WAL mode fails, but the checkpoint has emptied the WAL. Returns false when the WAL could
-// not be emptied (a reader held it for the whole busy timeout): unlinking it then would damage the old index if the
-// rename failed.
+// True when the old file's -wal or -journal holds anything. SQLite replays a -wal it finds next to a database
+// whatever the header says, and rolls back a hot -journal, without checking that either belongs to that file; once
+// the new file has the name, either would be applied to it. A -wal emptied by a TRUNCATE checkpoint is 0 bytes.
+function sidecarsHoldData(cur) {
+  return fileSize(cur + '-wal') > 0 || fileSize(cur + '-journal') > 0;
+}
+
+// Bring the old file's sidecars to empty: a read (which rolls back a hot journal), a TRUNCATE checkpoint (which
+// copies the WAL into the file and empties it), leaving WAL mode (which works only when no other connection is
+// open, and then SQLite deletes the -wal and -shm itself), and a proper close. Then the empty sidecars are removed:
+// on POSIX a connection still open on the old file keeps its own handles to them, so a connection to the new file
+// makes fresh ones instead of sharing the old WAL index; on Windows the unlink fails while the old file is open, and
+// so does the rename. Returns false, removing nothing, when data is still there (a reader held the WAL for the whole
+// busy timeout): removing it would lose writes to the old index, which stays live when the swap fails.
 function releaseOld(cur) {
   // Without the old file its sidecars are leftovers; with a damaged one there is nothing to protect.
-  let keepWal = false;
+  let protect = false;
   if (fs.existsSync(cur)) {
     const { DatabaseSync } = requireSqlite();
     let db = null;
-    keepWal = true;
+    protect = true;
     try {
       db = new DatabaseSync(cur);
       db.exec('PRAGMA busy_timeout=2000');
+      db.prepare('SELECT count(*) AS n FROM sqlite_master').get();
       db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-    } catch (e) {
-      keepWal = isBusy(e);
-    }
-    if (db) {
       try { db.exec('PRAGMA journal_mode=DELETE'); } catch { /* still open elsewhere */ }
-      try { db.close(); } catch { /* nothing to keep */ }
+    } catch (e) {
+      protect = isBusy(e);
+    } finally {
+      if (db) try { db.close(); } catch { /* nothing to keep */ }
     }
   }
-  if (keepWal && fileSize(cur + '-wal') > 0) return false;
-  // On POSIX a connection still open on the old file keeps its own handles to these; new connections to the new
-  // file then create fresh ones instead of sharing the old file's WAL index. On Windows the unlink fails while the
-  // file is open, and so does the rename below.
+  if (protect && sidecarsHoldData(cur)) return false;
   for (const s of SIDECARS) unlinkQuiet(cur + s);
   return true;
 }
 
-function renameRetry(from, to, ms) {
-  const until = Date.now() + ms;
-  for (;;) {
+// The waits between rename tries: 10 tries in about 2 s. On Windows the rename fails while any process has xcue.db
+// open (SQLite opens it without delete sharing) or a virus scanner looks at either file for a moment.
+const RENAME_WAITS_MS = [50, 100, 150, 200, 200, 250, 250, 300, 300];
+const TRANSIENT = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+// {ok, tries, why}. Before each try the old file's sidecars are checked again: a writer that committed since
+// releaseOld left data the new file must never see, and removing it would lose that write from the old index, which
+// stays live when the swap fails. So the swap stops there and keeps .new for the next pass, which checkpoints first.
+// Sidecars are never removed between tries.
+function renameRetry(from, to) {
+  for (let i = 0; ; i++) {
+    if (fs.existsSync(to) && sidecarsHoldData(to)) {
+      return { ok: false, tries: i, why: `${path.basename(to)} was written to during the swap` };
+    }
     try {
       fs.renameSync(from, to);
-      return true;
+      return { ok: true, tries: i + 1 };
     } catch (e) {
-      const transient = e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'EBUSY';
-      if (!transient || Date.now() >= until) return false;
-      for (const s of SIDECARS) unlinkQuiet(to + s);
-      sleepMs(100);
+      if (!TRANSIENT.has(e.code) || i >= RENAME_WAITS_MS.length) {
+        return { ok: false, tries: i + 1, why: `the rename failed with ${e.code || message(e)} after ${i + 1} tries` };
+      }
     }
+    sleepMs(RENAME_WAITS_MS[i]);
   }
 }
 
-function swapIn(indexDir) {
+function message(err) {
+  return err && err.message ? err.message : String(err);
+}
+
+// The build ran with synchronous=OFF, so its pages may still be in the OS cache: flushed before the file takes the
+// live name, or a power cut after the rename could leave a torn index. On Windows FlushFileBuffers needs write access.
+function flushFile(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r+');
+    fs.fsyncSync(fd);
+  } catch {
+    // A file system without fsync: the swap still happens.
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch { /* nothing to keep */ }
+  }
+}
+
+// Move xcue.db.new over xcue.db. false when there is nothing to swap or the swap failed; then .new is kept and
+// report.why (when a report object is given) says why.
+function swapIn(indexDir, report) {
+  const fail = (why) => {
+    if (report && why) report.why = why;
+    return false;
+  };
   const cur = path.join(indexDir, DB_FILE);
   const neu = cur + '.new';
   try {
@@ -260,8 +305,10 @@ function swapIn(indexDir) {
   } catch {
     return false;
   }
-  if (!releaseOld(cur)) return false;
-  if (!renameRetry(neu, cur, 5000)) return false;
+  flushFile(neu);
+  if (!releaseOld(cur)) return fail(`the WAL of ${DB_FILE} could not be emptied: a reader held it for the busy timeout`);
+  const r = renameRetry(neu, cur);
+  if (!r.ok) return fail(r.why);
   // The new file was built in rollback mode, so any -wal or -shm next to it while its header still says so was
   // left by a connection to the old file; applying it would corrupt the new index.
   if (inRollbackMode(cur)) for (const s of SIDECARS) unlinkQuiet(cur + s);
@@ -300,6 +347,6 @@ function stemmer() {
 }
 
 module.exports = {
-  DB_FILE, TOKENIZE, SCHEMA, requireSqlite, dbPath, openWrite, openBuild, openRead, createSchema, getMeta, setMeta,
-  tx, isBusy, refreshDf, nChunks, swapIn, stemmer,
+  DB_FILE, TOKENIZE, SCHEMA, requireSqlite, dbPath, openWrite, openBuild, openRead, createSchema, hasSchema, getMeta,
+  setMeta, tx, isBusy, refreshDf, nChunks, swapIn, stemmer,
 };

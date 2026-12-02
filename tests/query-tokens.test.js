@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const qt = require('../scripts/lib/query-tokens');
 const { terms } = require('../scripts/lib/terms');
@@ -23,7 +24,7 @@ beforeEach(() => {
 
 afterEach(() => {
   if (savedHome === undefined) delete process.env.XCUE_HOME; else process.env.XCUE_HOME = savedHome;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 function sqlite() {

@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const config = require('../scripts/lib/config');
 const store = require('../scripts/lib/store');
@@ -52,7 +53,7 @@ function setup(t, raw = {}) {
     assert.deepEqual(r.errors, []);
     return r;
   };
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.after(() => rmTree(base));
   return env;
 }
 
@@ -153,7 +154,7 @@ test('runEval: bad files and skipped questions', (t) => {
   })), {});
   assert.equal(rep.n, 1);
   assert.equal(rep.warnings.length, 2);
-  fs.rmSync(e.cfg.indexDir, { recursive: true, force: true });
+  rmTree(e.cfg.indexDir);
   assert.throws(() => evl.runEval(e.cfg, e.workFile('q2.json', JSON.stringify({ questions: [] })), {}), /no index/);
 });
 
@@ -248,13 +249,14 @@ test('runPrompts: typed prompts from a transcript, kinds, seen-set and epochs', 
   assert.deepEqual(rep.byKind.notification, { prompts: 1, spoke: 0, pointers: 0, chars: 0 });
   assert.equal(rep.byKind.slash.prompts, 1);
   assert.equal(rep.byKind.subagent.prompts, 1);
-  // Searched: spoke, seen (same doc and range), seen, spoke again after the compaction, and one with no forms.
+  // Spoke, seen (same doc and range), a repeat of the first (silent before any search, as in the hook), spoke again
+  // after the compaction, and one with no forms.
   assert.equal(rep.byKind.prompt.prompts, 5);
   assert.equal(rep.byKind.prompt.spoke, 2);
-  assert.deepEqual(rep.silent, { seen: 2, 'no-forms': 1 });
+  assert.deepEqual(rep.silent, { seen: 1, repeat: 1, 'no-forms': 1 });
   assert.equal(rep.charsPerEpoch.epochs, 2);
   assert.ok(rep.charsPerEpoch.max > 0 && rep.charsPerEpoch.p50 > 0);
-  assert.equal(rep.latencyMs.n, 5);
+  assert.equal(rep.latencyMs.n, 4);
   assert.ok(rep.latencyMs.p95 >= rep.latencyMs.p50);
   assert.deepEqual(rep.hookProcessMs, { skipped: 'disabled' });
   assert.deepEqual(rep.scope, { in: 5, out: 0, unknown: 0 });
@@ -291,7 +293,7 @@ test('runPrompts: plain prompt files and folders of transcripts', (t) => {
   assert.equal(rep.prompts, 4);
   assert.equal(rep.byKind.slash.prompts, 1);
   assert.equal(rep.byKind.prompt.spoke, 2);
-  assert.deepEqual(rep.silent, { seen: 1 });
+  assert.deepEqual(rep.silent, { repeat: 1 });
   const dir = path.join(e.work, 'projects');
   fs.mkdirSync(path.join(dir, 'p1', 'sub'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'p1', 'a.jsonl'), user('okapi weighting', { sessionId: 'x', cwd: e.notes }) + '\n');

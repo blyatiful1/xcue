@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 let home;
 let indexDir;
@@ -18,7 +19,7 @@ test.before(() => {
 });
 
 test.after(() => {
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 function freshDir(name) {
@@ -81,13 +82,13 @@ test('openRead: null on a missing file, read-only otherwise', () => {
   r.close();
 });
 
-test('openBuild: fresh file in rollback mode', () => {
+test('openBuild: fresh file in rollback mode, its journal in memory', () => {
   const dir = freshDir('b1');
   const file = path.join(dir, 'xcue.db.new');
   fs.writeFileSync(file, 'garbage');
   fs.writeFileSync(file + '-journal', 'garbage');
   const db = store.openBuild(file);
-  assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
+  assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'memory');
   assert.equal(db.prepare('PRAGMA synchronous').get().synchronous, 0);
   assert.equal(store.getMeta(db, 'schema'), '1');
   db.close();

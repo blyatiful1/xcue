@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const { maskEmails, maskPhones, makeMasker } = require('../scripts/lib/mask');
 const config = require('../scripts/lib/config');
@@ -23,7 +24,7 @@ beforeEach(() => {
 
 afterEach(() => {
   if (savedHome === undefined) delete process.env.XCUE_HOME; else process.env.XCUE_HOME = savedHome;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 test('e-mail addresses become [email]', () => {

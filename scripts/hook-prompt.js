@@ -65,13 +65,23 @@ async function main() {
     session, epoch: state.epoch, kind, silent: null, forms: 0, rare: 0, pointers: [], chars: 0, ms: 0, arm,
     event: 'prompt', cwd,
   };
+  let dirty = false;
   const finish = (silent) => {
+    // A searched prompt's hash is kept even when it stays silent, so its repeats cost no search.
+    if (dirty) seen.save(cfg.indexDir, state);
     rec.silent = silent;
     rec.ms = elapsedMs();
     log.pointer(cfg.xcueHome, rec);
   };
   // Skipped kinds exit before anything loads SQLite.
   if (kind !== 'prompt') return finish('skip-' + kind);
+  // A prompt already searched this epoch (a scheduled check-in fired again, a prompt sent twice) is silent before any
+  // query: it would only get the next hits for the same words, and an exact id in it would pass the epoch cap each
+  // time (section 2.4).
+  const key = seen.promptKey(input.prompt, seen.saltOf(state));
+  if (seen.isRepeat(state, key)) return finish('repeat');
+  seen.addPrompt(state, key);
+  dirty = true;
 
   const query = require('./lib/query');
   const pointer = require('./lib/pointer');
@@ -93,6 +103,7 @@ async function main() {
   for (const c of said.picks) state.pointers.push(c.key);
   state.chars += said.line.length;
   seen.save(cfg.indexDir, state);
+  dirty = false;
   // The off arm of an A/B run computes, records and logs the same, and prints nothing: its record keeps the pointers
   // it would have given (for counterfactual opens), injects 0 characters and keeps the line length as wouldChars.
   if (arm === 'on') await hookio.emit('UserPromptSubmit', said.line);

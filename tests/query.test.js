@@ -13,6 +13,7 @@ const store = require('../scripts/lib/store');
 const indexer = require('../scripts/lib/indexer');
 const log = require('../scripts/lib/log');
 const query = require('../scripts/lib/query');
+const { caseFolds, rmTree } = require('./portable');
 
 delete process.env.XCUE_DRY;
 
@@ -65,7 +66,7 @@ function setup(t, raw = {}) {
   env.paths = (res) => res.hits.map((h) => path.relative(notes, h.path).split(path.sep).join('/'));
   t.after(() => {
     delete process.env.XCUE_DRY;
-    fs.rmSync(base, { recursive: true, force: true });
+    rmTree(base);
   });
   return env;
 }
@@ -184,15 +185,19 @@ test('filters: since, path part and source', (t) => {
   fs.mkdirSync(other);
   e.reload({ sources: [...e.raw.sources, { name: 'other', kind: 'dir', root: other }] });
   const march5 = Date.UTC(2026, 2, 5, 10, 0);
+  // Two folders whose names differ only in case, so the path part is shown to match without case. A file system
+  // that folds case (NTFS, APFS) makes them one folder, Area, and the test then checks that the filter still finds
+  // both docs (owner finding 6). Probed, not taken from the platform.
+  const late = caseFolds(e.notes) ? 'Area/late.md' : 'area/late.md';
   e.write('Area/Early.md', '# E\n\nnarwhal early\n', Date.UTC(2026, 0, 10, 8, 0));
   e.write('area/late.md', '# L\n\nnarwhal late\n', march5);
   fs.writeFileSync(path.join(other, 'x.md'), '# X\n\nnarwhal elsewhere\n');
   e.pass();
   assert.equal(e.search('narwhal').hits.length, 3);
-  assert.deepEqual(e.paths(e.search('narwhal', { since: '2026-03-05' })).sort(), ['../other/x.md', 'area/late.md']);
-  assert.deepEqual(e.paths(e.search('narwhal', { since: '2026-03-05 10:00' })).sort(), ['../other/x.md', 'area/late.md']);
+  assert.deepEqual(e.paths(e.search('narwhal', { since: '2026-03-05' })).sort(), ['../other/x.md', late]);
+  assert.deepEqual(e.paths(e.search('narwhal', { since: '2026-03-05 10:00' })).sort(), ['../other/x.md', late]);
   assert.deepEqual(e.paths(e.search('narwhal', { since: '2026-03-05 10:01', source: 'notes' })), []);
-  assert.deepEqual(e.paths(e.search('narwhal', { pathPart: 'AREA/' })).sort(), ['Area/Early.md', 'area/late.md']);
+  assert.deepEqual(e.paths(e.search('narwhal', { pathPart: 'AREA/' })).sort(), ['Area/Early.md', late]);
   assert.deepEqual(e.paths(e.search('narwhal', { pathPart: 'early' })), ['Area/Early.md']);
   assert.deepEqual(e.search('narwhal', { source: 'other' }).hits.map((h) => h.source), ['other']);
   assert.equal(e.search('narwhal', { source: 'nope' }).silent, 'no-hits');
@@ -236,7 +241,7 @@ test('silence: no forms, no rare form, no hits, FTS error, no index', (t) => {
   const errors = log.readErrors(e.home).filter((x) => x.where === 'fts-error');
   assert.equal(errors.length, 1);
 
-  fs.rmSync(e.cfg.indexDir, { recursive: true, force: true });
+  rmTree(e.cfg.indexDir);
   assert.equal(query.run(e.cfg, 'filler', { mode: 'hook' }).silent, 'no-index');
 });
 
@@ -295,14 +300,16 @@ test('freshness: an edited file is reindexed, a deleted file is dropped', (t) =>
   assert.equal(e.withDb((db) => db.prepare('SELECT count(*) AS n FROM doc').get().n), 1);
 });
 
-test('freshness skips files of 1 MB or more', (t) => {
+test('freshness: the hook skips files of 1 MB or more, find reindexes them', (t) => {
   const e = setup(t);
   const f = e.write('big.md', '# Big\n\nmeerkat first\n', Date.now() - DAY);
   e.pass();
   fs.writeFileSync(f, '# Big\n\nmeerkat bigword\n\n' + 'filler words here\n'.repeat(70000));
   assert.ok(fs.statSync(f).size >= query.REFRESH_MAX_BYTES);
-  query.run(e.cfg, 'meerkat');
+  query.run(e.cfg, 'meerkat', { mode: 'hook' });
   assert.equal(e.search('bigword').silent, 'no-hits');
+  query.run(e.cfg, 'meerkat');
+  assert.deepEqual(e.paths(e.search('bigword')), ['big.md']);
 });
 
 test('typo fallback: off by default, replaces plain words only, at most two', (t) => {

@@ -3,7 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { matchRel } = require('./deny');
+const { matchRel, normPath, realSpelling } = require('./deny');
 const { isUnder } = require('./config');
 
 const DEFAULT_LIMITS = { maxFilesPerSource: 200000, maxDepth: 32 };
@@ -83,6 +83,29 @@ function fileEntryOf(src, st) {
   };
 }
 
+// The configured path as the file system spells it, when that differs: reached through a link or junction in a parent
+// folder, or written with an 8.3 short name. null when it is the same.
+function aliasOf(p) {
+  const real = realSpelling(p);
+  return real && normPath(real) !== normPath(p) ? real : null;
+}
+
+// The deny check for paths below root. The rules on absolute paths (always, prefixes) are tested on the real spelling
+// too, so a root such as D:\links\home\.claude, where D:\links\home is a junction, cannot reach an always-denied
+// folder under another name. Names below the root come from the folder listing and are the same in both.
+function checkerFor(deny, root) {
+  const alias = aliasOf(root);
+  if (!alias) return (abs, rel, isDir) => deny.check(abs, rel, isDir);
+  return (abs, rel, isDir) => deny.check(abs, rel, isDir)
+    || deny.check(rel ? path.join(alias, ...rel.split('/')) : alias, rel, isDir);
+}
+
+// A file source: its own path, and its real spelling with the real file name (an 8.3 name hides the name rules).
+function fileDenied(deny, file) {
+  const alias = aliasOf(file);
+  return deny.check(file, path.basename(file), false) || (alias && deny.check(alias, path.basename(alias), false));
+}
+
 // A configured root or file that is itself a link is not followed either; it is counted as denied by 'symlink'
 // so doctor shows it.
 function walkDir(src, limits, deny, stats, out, seen) {
@@ -90,7 +113,8 @@ function walkDir(src, limits, deny, stats, out, seen) {
   if (!rootSt) return 0;
   if (rootSt.isSymbolicLink()) { countDenied(stats, 'symlink'); return 0; }
   if (!rootSt.isDirectory()) return 0;
-  const rootRule = deny.check(src.root, '', true);
+  const check = checkerFor(deny, src.root);
+  const rootRule = check(src.root, '', true);
   if (rootRule) { countDenied(stats, rootRule); return 0; }
 
   let filesSeen = 0;
@@ -127,7 +151,7 @@ function walkDir(src, limits, deny, stats, out, seen) {
       }
       if (isDir) {
         if (!enterable(src, d.name, dir.depth)) continue;
-        const rule = deny.check(abs, rel, true);
+        const rule = check(abs, rel, true);
         if (rule) { countDenied(stats, rule); continue; }
         if (dir.depth + 1 > limits.maxDepth) {
           if (!depthRecorded) stats.bounds.push({ source: src.name, kind: 'depth', at: rel });
@@ -145,7 +169,7 @@ function walkDir(src, limits, deny, stats, out, seen) {
       }
       const isHeader = headerFlag(src, rel);
       if (isHeader === null) continue;
-      const rule = deny.check(abs, rel, false);
+      const rule = check(abs, rel, false);
       if (rule) { countDenied(stats, rule); continue; }
       const st = lstatQuiet(abs);
       if (!st || !st.isFile()) continue;
@@ -165,7 +189,7 @@ function walkFile(src, deny, stats, out, seen) {
   if (!st) return 0;
   if (st.isSymbolicLink()) { countDenied(stats, 'symlink'); return 0; }
   if (!st.isFile()) return 0;
-  const rule = deny.check(src.path, path.basename(src.path), false);
+  const rule = fileDenied(deny, src.path);
   if (rule) { countDenied(stats, rule); return 0; }
   const key = pathKey(src.path);
   if (seen.has(key)) return 0;
@@ -206,34 +230,47 @@ function resolveInDir(src, file, limits, deny) {
   if (isHeader === null) return null;
   let st = lstatQuiet(src.root);
   if (!st || st.isSymbolicLink() || !st.isDirectory()) return null;
-  if (deny.check(src.root, '', true)) return null;
+  const check = checkerFor(deny, src.root);
+  if (check(src.root, '', true)) return null;
   let dirAbs = src.root;
   for (let i = 0; i < folders; i++) {
     dirAbs = path.join(dirAbs, parts[i]);
     st = lstatQuiet(dirAbs);
     if (!st || st.isSymbolicLink() || !st.isDirectory()) return null;
-    if (deny.check(dirAbs, parts.slice(0, i + 1).join('/'), true)) return null;
+    if (check(dirAbs, parts.slice(0, i + 1).join('/'), true)) return null;
   }
-  if (deny.check(file, rel, false)) return null;
+  if (check(file, rel, false)) return null;
   st = lstatQuiet(file);
   if (!st || !st.isFile()) return null;
+  const real = process.platform === 'win32' ? realTail(file, parts.length) : null;
+  if (real && shortNameDenied(check, src.root, parts, real)) return null;
   // The walk's spelling, the configured root and the names on disk, so the doc is found under the path the walk
   // stored: on Windows a caller may write C:\Users\... for a root configured as c:/users/... .
-  const names = process.platform === 'win32' ? diskNames(file, parts) : parts;
+  const names = real && real.every((n, i) => n.toLowerCase() === parts[i].toLowerCase()) ? real : parts;
   return dirEntryOf(src, path.join(src.root, ...names), names.join('/'), isHeader, st);
 }
 
-// The on-disk names of the last parts of a path whose folders below the root are no links: the tail of its real path.
-// The caller's names when that cannot be told (an 8.3 short name, an error).
-function diskNames(file, parts) {
+// The on-disk names of the last n parts of a path whose folders below the root are no links: the tail of its real
+// path, or null on an error.
+function realTail(file, n) {
   try {
-    const names = fs.realpathSync.native(file).split(/[\\/]+/).slice(-parts.length);
-    const same = names.length === parts.length && names.every((n, i) => n.toLowerCase() === parts[i].toLowerCase());
-    if (same) return names;
+    const names = fs.realpathSync.native(file).split(/[\\/]+/).slice(-n);
+    return names.length === n ? names : null;
   } catch {
-    // keep the caller's names
+    return null;
   }
-  return parts;
+}
+
+// On Windows a caller (an Edit's file_path, a pending line) may write a folder or file by its 8.3 short name, such as
+// PROJEC~1 for projects or SECRET~1 for secrets, which no rule matches. When the names on disk differ by more than
+// letter case, they are checked too, folder by folder.
+function shortNameDenied(check, root, parts, names) {
+  if (names.every((n, i) => normPath(n) === normPath(parts[i]))) return false;
+  for (let i = 0; i < names.length; i++) {
+    const isDir = i < names.length - 1;
+    if (check(path.join(root, ...names.slice(0, i + 1)), names.slice(0, i + 1).join('/'), isDir)) return true;
+  }
+  return false;
 }
 
 // The entry for one absolute path (post-edit, the pending drain, query-time refresh), or null when it belongs to no
@@ -247,7 +284,7 @@ function resolveFile(cfg, abs, deny) {
       if (!samePath(file, path.resolve(src.path))) continue;
       const st = lstatQuiet(src.path);
       if (!st || !st.isFile()) return null;
-      if (deny.check(src.path, path.basename(src.path), false)) return null;
+      if (fileDenied(deny, src.path)) return null;
       return fileEntryOf(src, st);
     }
     if (src.kind !== 'dir') continue;
@@ -264,4 +301,4 @@ function boundText(b) {
   return `source "${b.source}" stopped at the ${b.kind} limit (${b.at})`;
 }
 
-module.exports = { walkSources, resolveFile, effectiveSource, headerFlag, boundText };
+module.exports = { walkSources, resolveFile, effectiveSource, headerFlag, boundText, checkerFor, fileDenied };

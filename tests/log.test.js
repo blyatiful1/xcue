@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const config = require('../scripts/lib/config');
 const log = require('../scripts/lib/log');
@@ -25,7 +26,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 function errorLines() {

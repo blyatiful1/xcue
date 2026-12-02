@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const secrets = require('../scripts/lib/secrets');
 const { maskEmails } = require('../scripts/lib/mask');
@@ -23,7 +24,7 @@ beforeEach(() => {
 
 afterEach(() => {
   if (savedHome === undefined) delete process.env.XCUE_HOME; else process.env.XCUE_HOME = savedHome;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 // Key-shaped values are built at run time, so the repository never holds a string that looks like a real key.
@@ -40,7 +41,41 @@ const KEYS = {
   'jwt': 'ey' + 'J' + r('hbGciOiJ', 4) + '.' + 'eyJzdWIi',
   'google-oauth-secret': 'GOC' + 'SPX-' + r('aB3_-', 5),
   'google-api-key': 'AI' + 'za' + r('Sy0_-', 7),
+  'github-token': 'gh' + 'o_' + r('aB3', 12),
+  'stripe-key': 's' + 'k_live_' + r('aB3d', 5),
+  'riot-key': 'RG' + 'API-' + '0a1b2c3d-' + '4e5f-' + '6a7b-' + '8c9d-' + '0e1f2a3b4c5d',
+  'huggingface-token': 'h' + 'f_' + r('aB3', 11),
+  // A Discord token's first part is the base64 of a decimal user id.
+  'discord-bot-token': Buffer.from('1234567890' + '12345678').toString('base64') + '.' + 'GaBcDe' + '.' + r('aB3_-', 7),
+  'gitlab-token': 'gl' + 'pat-' + r('aB3_-', 4),
+  'npm-token': 'np' + 'm_' + r('aB3', 12),
+  'pypi-token': 'py' + 'pi-' + 'AgEIcHlw' + 'aS5vcmc' + r('aB3_-', 12),
+  'sendgrid-key': 'S' + 'G.' + r('aB3_-', 4) + 'aB' + '.' + r('aB3_-', 8) + 'aB3',
+  'telegram-bot-token': '1234' + '56789' + ':A' + 'A' + r('aB3_-', 6) + 'aB3',
+  'xai-key': 'x' + 'ai-' + r('aB3', 8),
 };
+
+// More shapes per pattern: OpenAI project, service-account and admin keys, Stripe test and restricted keys, the other
+// GitHub token kinds, a test.pypi.org token, the shortest and longest Discord ids.
+const MORE = [
+  ['openai-key', 'sk-' + 'proj-' + r('Ab9_-', 30)],
+  ['openai-key', 'sk-' + 'svcacct-' + r('Ab9_-', 10)],
+  ['openai-key', 'sk-' + 'admin-' + r('Ab9-_', 5)],
+  ['stripe-key', 's' + 'k_test_' + r('aB3d', 6)],
+  ['stripe-key', 'r' + 'k_live_' + r('aB3d', 25)],
+  ['stripe-key', 'r' + 'k_test_' + r('aB3d', 4)],
+  ['github-token', 'gh' + 'u_' + r('aB3', 12)],
+  ['github-token', 'gh' + 's_' + r('aB3', 12)],
+  ['github-token', 'gh' + 'r_' + r('aB3', 12)],
+  ['github-pat', 'gh' + 'p_' + r('aB3', 12)],
+  ['pypi-token', 'py' + 'pi-' + 'AgENdGVzdC5' + 'weXBpLm9yZw' + r('aB3_-', 12)],
+  ['riot-key', 'RG' + 'API-' + 'ABCDEF01-' + '2345-' + '6789-' + 'abcd-' + 'ef0123456789'],
+  ['discord-bot-token', Buffer.from('8' + r('0', 16)).toString('base64').replace(/=+$/, '') + '.' + 'Ab_-9z' + '.'
+    + r('aB3_-', 6) + 'aB'],
+  ['discord-bot-token', Buffer.from('9' + r('9', 19)).toString('base64').replace(/=+$/, '') + '.' + 'Ab_-9z' + '.'
+    + r('aB3_-', 8)],
+  ['telegram-bot-token', '1234' + '5678' + ':A' + 'A' + r('aB3_-', 6) + 'aB3'],
+];
 
 test('every built-in pattern catches a key-shaped value', () => {
   const names = secrets.PATTERNS.map(([n]) => n);
@@ -49,6 +84,14 @@ test('every built-in pattern catches a key-shaped value', () => {
     const hit = secrets.scan('config line: ' + value + ' end', secrets.PATTERNS);
     assert.ok(hit, name);
     assert.equal(hit.pattern, name);
+  }
+});
+
+test('more shapes: OpenAI project and admin keys, Stripe, GitHub token kinds, test PyPI, Discord id lengths', () => {
+  for (const [name, value] of MORE) {
+    const hit = secrets.scan('value: ' + value + ' end', secrets.PATTERNS);
+    assert.ok(hit, value.slice(0, 8));
+    assert.equal(hit.pattern, name, value.slice(0, 8));
   }
 });
 
@@ -74,6 +117,21 @@ test('prose that only names a key format stays findable', () => {
     'github_pat_ is the fine-grained prefix',
     'An sk- key is an OpenAI key.',
     'The header reads BEGIN PRIVATE KEY in a PEM file.',
+    'OpenAI project keys start with sk-proj- and service accounts use sk-svcacct- or sk-admin-.',
+    'Stripe secret keys begin with sk_live_ or sk_test_; restricted keys with rk_live_.',
+    'Riot keys look like RGAPI- followed by a UUID.',
+    'Hugging Face tokens start with hf_ and are read-only by default.',
+    'GitHub also issues gho_, ghu_, ghs_ and ghr_ tokens.',
+    'A Discord bot token has three parts joined by dots, the first starting with M, N or O.',
+    'GitLab tokens start with glpat- and npm tokens with npm_.',
+    'PyPI tokens start with pypi-AgEIcHlwaS5vcmc and are long.',
+    'SendGrid keys start with SG. and a Telegram bot token is the bot id, a colon and AA.',
+    'xAI keys start with xai- as well.',
+    'ObservableCollectionHelpers.Config.ValidateAllRegisteredHandlersNow is a long dotted name.',
+    'NotificationSettingsPanel.render.shouldComponentUpdateWithProps too.',
+    'Call 0123456789:AA at the office, ext 12.',
+    'the hf_hub_download helper and the npm_config_cache variable',
+    'see the sk-proj-overview page and the rk_live_ toggle',
   ];
   for (const p of prose) assert.equal(secrets.scan(p), null, p);
 });
@@ -84,6 +142,14 @@ test('a token boundary is required before the prefix', () => {
   assert.equal(secrets.scan('MYAKIA' + r('A1B2', 4)), null);
   assert.equal(secrets.scan('x' + KEYS['github-pat']), null);
   assert.equal(secrets.scan('_' + KEYS['google-api-key']), null);
+  for (const name of ['github-token', 'stripe-key', 'riot-key', 'huggingface-token', 'discord-bot-token', 'gitlab-token',
+    'npm-token', 'pypi-token', 'sendgrid-key', 'telegram-bot-token', 'xai-key']) {
+    assert.equal(secrets.scan('x' + KEYS[name]), null, name);
+    assert.equal(secrets.scan('-' + KEYS[name]), null, name);
+    assert.ok(secrets.scan('"' + KEYS[name] + '"'), name);
+  }
+  // A bot id of 11 digits is no Telegram bot id: the digits must start the token.
+  assert.equal(secrets.scan('12' + KEYS['telegram-bot-token']), null);
   // A boundary character before the prefix keeps the hit.
   assert.ok(secrets.scan('key=' + KEYS['openai-key']));
   assert.ok(secrets.scan('(' + KEYS['aws-access-key'] + ')'));
@@ -101,6 +167,21 @@ test('content one character short of the key shape is not a hit', () => {
     'GOC' + 'SPX-' + r('a', 19),
     'AI' + 'za' + r('a', 34),
     'github' + '_pat_' + r('a', 59),
+    'gh' + 'o_' + r('a', 35),
+    'sk-' + 'proj-' + r('a', 19),
+    's' + 'k_live_' + r('a', 15),
+    'RG' + 'API-' + '0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5',
+    'h' + 'f_' + r('a', 29),
+    Buffer.from('1234567890' + '12345678').toString('base64') + '.' + 'GaBcDe' + '.' + r('a', 26),
+    Buffer.from('1234567890' + '12345678').toString('base64') + '.' + 'GaBcD' + '.' + r('a', 30),
+    'gl' + 'pat-' + r('a', 19),
+    'np' + 'm_' + r('a', 35),
+    'py' + 'pi-' + 'AgEIcHlw' + 'aS5vcmc' + r('a', 49),
+    'S' + 'G.' + r('a', 21) + '.' + r('a', 43),
+    'S' + 'G.' + r('a', 22) + '.' + r('a', 42),
+    '1234' + '567' + ':A' + 'A' + r('a', 33),
+    '1234' + '56789' + ':A' + 'A' + r('a', 32),
+    'x' + 'ai-' + r('a', 19),
   ];
   for (const s of short) assert.equal(secrets.scan(s + ' '), null, s);
   assert.equal(secrets.scan('ey' + 'J' + r('a', 40)), null, 'a JWT needs the dot');
@@ -129,7 +210,9 @@ const fill = (unit, n = MB) => unit.repeat(Math.ceil(n / unit.length)).slice(0, 
 
 function adversarial() {
   const prefixes = ['-----BEGIN ', 'ghp_', 'github_pat_', 'sk-ant-', 'sk-', 'AKIA', 'xoxb-', 'client_secret', 'eyJ',
-    'GOCSPX-', 'AIza', 'client_secret="'];
+    'GOCSPX-', 'AIza', 'client_secret="', 'sk-proj-', 'sk-svcacct-', 'sk-admin-', 'gho_', 'ghs_', 'sk_live_',
+    'rk_test_', 'RGAPI-', 'RGAPI-0a1b2c3d-', 'hf_', 'MTIz', 'MTIzNDU2Nzg5MDEyMzQ1Njc4.', 'MTIzNDU2Nzg5MDEyMzQ1Njc4.aBcDeF.',
+    'glpat-', 'npm_', 'pypi-AgEIcHlwaS5vcmc', 'SG.', 'SG.aaaaaaaaaaaaaaaaaaaaaa.', '123456789:AA', '123456789:', 'xai-'];
   const inputs = {
     'letters': fill('a'),
     'class run': fill('aZ9_-'),
@@ -137,6 +220,12 @@ function adversarial() {
     'private key header without end': '-----BEGIN ' + fill('A', MB - 11),
     'jwt without dot': 'eyJ' + fill('a', MB - 3),
     'client secret run': 'client_secret' + fill(' ', MB / 2) + fill('a', MB / 2),
+    'digits': fill('1234567890'),
+    'digits and colons': fill('123456789:'),
+    'dotted base64 runs': fill('MTIzNDU2Nzg5MDEyMzQ1Njc4.'),
+    'dotted base64 near miss': fill(' MTIzNDU2Nzg5MDEyMzQ1Njc4.aBcDeF.' + 'a'.repeat(26)),
+    'many dots': fill('M.'),
+    'uuid-like runs': fill('RGAPI-0a1b2c3d-4e5f-6a7b-8c9d-'),
   };
   for (const p of prefixes) {
     inputs['prefix repeated: ' + p] = fill(p);

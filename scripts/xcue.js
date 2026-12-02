@@ -42,8 +42,9 @@ const USAGE = `usage: xcue <command> [options]
   stats [--days N]                   how often the hook spoke and what was opened (default 7 days)
   miss "<question>" <path:lines> "<how found>"
                                      append a miss to <XCUE_HOME>/MISSES.md
-  eval [<file>] [--misses] [--prompts <file>] [--json]
+  eval [<file>] [--misses] [--prompts <file> [--before-prompt]] [--json]
                                      retrieval eval, misses rerun, real-prompt dry run
+                                     (--before-prompt: skip docs dated after each prompt)
 
 XCUE_HOME defaults to ~/.xcue. XCUE=off turns every hook off.`;
 
@@ -235,10 +236,12 @@ function cmdIndex(argv) {
   if (res.appended) parts.splice(2, 0, `${int(res.appended)} appended`);
   if (res.pending) parts.push(`${int(res.pending)} pending drained`);
   // A refused rebuild (the walk could not see docs the index holds) leaves no xcue.db.new.
-  if (opts.full) {
+  if (opts.full || res.rebuilt) {
     parts.push(res.swapped ? 'new index swapped in' : res.refused === 'incomplete-walk' ? 'old index kept'
       : 'new index kept as xcue.db.new');
   }
+  // A changed pass that found an index built with other secret patterns rebuilt it (indexer.scanOutdated).
+  if (res.rebuilt === 'secret-patterns') parts.push('rebuilt: the secret patterns changed');
   out(`xcue index: ${parts.join(', ')}`);
   for (const b of res.bounds || []) out(`walk bound hit: ${boundText(b)}`);
   if (res.secretHits) out('chunks with a secret pattern were not indexed; xcue doctor counts them, the log names none');
@@ -432,6 +435,61 @@ function sourceWhere(src) {
   return `${src.repo}@${src.ref}`;
 }
 
+// The folder or file a source reads from, both as configured and as the file system spells it (the walk tests both).
+function sourcePaths(src) {
+  const p = src.kind === 'dir' ? src.root : src.kind === 'file' ? src.path : src.kind === 'git' ? src.repo : null;
+  if (!p) return [];
+  const real = require('./lib/deny').realSpelling(p);
+  return real && real !== p ? [p, real] : [p];
+}
+
+// A source whose root or file falls under an always-denied path reads nothing there (section 5.2), and nothing in the
+// config can lift it. Returns the warning text, or null.
+function sourceAlways(src, deny) {
+  const paths = sourcePaths(src);
+  for (const p of paths) {
+    const at = deny.alwaysDenied(p, src.kind !== 'file');
+    if (!at) continue;
+    const what = at.projects ? 'always denied but for the memory folders of its projects' : 'always denied';
+    return `${paths[0]} is under ${at.path}, which is ${what}, so nothing there is indexed`;
+  }
+  return null;
+}
+
+// A source at or above Claude Code's projects folder, or at a project folder in it, passes through it and indexes only
+// the memory folders there. One at the folder or a project folder that does not recurse reads nothing: every file
+// directly in them is denied. Returns [status, text], or null.
+function sourceProjects(src, deny) {
+  for (const p of sourcePaths(src)) {
+    const at = deny.projectsLevel(p);
+    if (!at) continue;
+    const inside = at.find((a) => a.inside);
+    if (inside && src.kind === 'dir' && !src.recursive) {
+      return ['warn', `${p} is in ${inside.path}, where only the memory folders are indexed, but the source is not `
+        + 'recursive, so it reads nothing; set "recursive": true or use the <project>/memory folder as the root'];
+    }
+    // Every projects folder the source holds, so the one Claude Code uses (it may be $CLAUDE_CONFIG_DIR's) is named.
+    const where = at.map((a) => a.path).join(' and ');
+    return ['--', `only the memory folders below ${where} are indexed (<project>/memory); transcripts and other `
+      + 'session data stay denied'];
+  }
+  return null;
+}
+
+// Projects folders the hooks recorded from Claude Code's environment that this process's environment does not name
+// (a shell or scheduled run without Claude Code's CLAUDE_CONFIG_DIR). They stay denied all the same. Returns the
+// info text, or null.
+function projectsNotInEnv(cfg) {
+  const deny = require('./lib/deny');
+  const here = new Set(deny.envProjects().map(deny.normPath));
+  const other = deny.recordedProjects(cfg.xcueHome).filter((f) => !here.has(deny.normPath(f)));
+  if (!other.length) return null;
+  const dir = process.env.CLAUDE_CONFIG_DIR;
+  const env = dir ? `CLAUDE_CONFIG_DIR is ${dir}` : 'CLAUDE_CONFIG_DIR is not set';
+  return `Claude Code's projects folder ${other.join(', ')} (recorded by the hooks) is not this environment's (${env}); `
+    + 'it stays denied but for its memory folders. Give a scheduled run the CLAUDE_CONFIG_DIR Claude Code has';
+}
+
 // A dir root or file source that is itself a symlink or junction is never followed (section 5.2), so the walk reads
 // nothing there. Returns the warning text, or null.
 function sourceLink(src) {
@@ -573,6 +631,42 @@ function doctorRules(r, cfg, db) {
   }
 }
 
+const LOCK_STALE_TEXT = {
+  'no-heartbeat': 'no heartbeat for over 10 min', 'pid-gone': 'its process is gone',
+  'pid-reused': 'its pid now belongs to another process', unreadable: 'unreadable for over 60 s',
+};
+
+function secondsAgo(ms) {
+  if (!Number.isFinite(ms)) return 'unknown';
+  return ms < 120000 ? `${int(Math.max(0, ms) / 1000)} s ago` : ago(ms);
+}
+
+// The index lock (section 5.8): the pass holding it, since when, and its last heartbeat (the lock's mtime, refreshed
+// at least every 30 s while the pass runs). A stale lock is replaced by the next pass.
+function doctorLock(r, cfg) {
+  let info;
+  try {
+    info = require('./lib/indexer').lockInfo(cfg.indexDir);
+  } catch (e) {
+    r.line('warn', `index lock: ${e.message}`);
+    return;
+  }
+  if (!info) {
+    r.line('ok', 'index lock: free, no pass running');
+    return;
+  }
+  const beat = `last heartbeat ${secondsAgo(info.heartbeatAgeMs)}`;
+  let who = 'a pass whose lock cannot be read';
+  if (info.pid !== null) {
+    const host = info.host && info.host !== os.hostname() ? ` on ${info.host}` : '';
+    const startMs = Date.parse(info.started || '');
+    const since = Number.isFinite(startMs) ? ` since ${info.started} (${ago(Date.now() - startMs)})` : '';
+    who = `pid ${int(info.pid)}${host}${since}`;
+  }
+  if (!info.stale) r.line('ok', `index lock: held by ${who}, ${beat}`);
+  else r.line('warn', `index lock: stale, ${LOCK_STALE_TEXT[info.stale]}: ${who}, ${beat}; the next pass replaces it`);
+}
+
 function doctorLogs(r, cfg) {
   const log = require('./lib/log');
   const since = Date.now() - 7 * DAY_MS;
@@ -596,6 +690,12 @@ function matchesEmpty(src) {
 function doctorSecrets(r, cfg) {
   const extra = cfg.secrets.extra || [];
   r.line('ok', `secret patterns: ${int(require('./lib/secrets').PATTERNS.length)} built in, ${int(extra.length)} extra`);
+  // An index built with other patterns, or by 0.1.0 (no stored signature), may still hold chunks the current ones drop.
+  const indexer = require('./lib/indexer');
+  if (indexer.scanOutdated(cfg, indexer.scanSignature(cfg))) {
+    r.line('warn', 'secret patterns: the index was built with other patterns (or by xcue 0.1.0), so it may still hold '
+      + 'chunks they now drop; the next index pass rebuilds it, or run: xcue index');
+  }
   extra.forEach((src, i) => {
     const res = probePattern(src);
     const label = `secrets.extra[${i}] ${JSON.stringify(src)}`;
@@ -618,7 +718,7 @@ function samplePrompt(db) {
   return 'what does the release plan say about version 0.9.0';
 }
 
-function doctorHook(r, cfg, db) {
+function doctorHook(r, cfg, prompt) {
   const hook = path.join(__dirname, 'hook-prompt.js');
   if (!fs.existsSync(hook)) {
     r.line('--', 'hook latency: scripts/hook-prompt.js not found, skipped');
@@ -627,7 +727,7 @@ function doctorHook(r, cfg, db) {
   const scope = cfg.scopes.find((s) => fs.existsSync(s)) || cfg.scopes[0];
   const input = JSON.stringify({
     session_id: 'xcue-doctor', transcript_path: '', cwd: scope || process.cwd(), hook_event_name: 'UserPromptSubmit',
-    prompt: samplePrompt(db),
+    prompt,
   });
   const env = { ...process.env, XCUE_DRY: '1' };
   delete env.XCUE;
@@ -664,14 +764,31 @@ function claudeVersion() {
   }
 }
 
+// XCUE_DOCTOR_CLAUDE=off: doctor starts no claude process (a test run, a machine where it must not run). The test
+// suite sets it for every doctor it runs, so `npm test` never starts the Claude binary (owner finding 7).
+function claudeCheckOff() {
+  return String(process.env.XCUE_DOCTOR_CLAUDE || '').trim().toLowerCase() === 'off';
+}
+
+// Another Claude Code version may cut a skill's kept copy elsewhere. That is worth knowing, not a problem: the model
+// is kept, and the line says what to re-check, so it is an info line, never warn or FAIL. Skipping the version check
+// is an info line too: nothing is wrong, the installed version is just not looked at.
 function doctorSkillCut(r, cfg) {
   const chars = cfg.compact.skillCutChars;
-  const installed = claudeVersion();
   const base = `skill cut: compact.skillCutChars ${int(chars)}; the default ${SKILL_CUT_CHARS} matches Claude Code `
     + `${SKILL_CUT_VERSION} (5000 tokens x 4 chars, minus a 100-character marker)`;
+  if (claudeCheckOff()) {
+    r.line('--', base);
+    r.line('info', 'Claude Code version check skipped (XCUE_DOCTOR_CLAUDE=off)');
+    return;
+  }
+  const installed = claudeVersion();
   if (!installed) r.line('--', `${base}; installed Claude Code not found`);
   else if (installed === SKILL_CUT_VERSION) r.line('ok', `${base}; installed ${installed}`);
-  else r.line('warn', `${base}; installed ${installed}: recheck the cut size`);
+  else {
+    r.line('info', `${base}; installed ${installed}, not the ${SKILL_CUT_VERSION} the skill-cut model was checked `
+      + 'against: re-check compact.skillCutChars');
+  }
 }
 
 function cmdDoctor(argv) {
@@ -732,19 +849,31 @@ function cmdDoctor(argv) {
     for (const s of cfg.scopes) r.sub(fs.existsSync(s) ? s : `${s} (does not exist)`);
   }
   if (!cfg.sources.length) r.line('warn', 'sources: none configured');
+  const sourceDeny = require('./lib/deny').makeDeny(cfg, { always: require('./lib/indexer').evalSets(cfg) });
   for (const src of cfg.sources) {
-    const problem = sourceLink(src) || sourceProblem(src);
+    let problem = sourceLink(src) || sourceProblem(src) || sourceAlways(src, sourceDeny);
+    let projects = problem ? null : sourceProjects(src, sourceDeny);
+    // A source that reads nothing gets one warn line, not an ok line followed by a warning.
+    if (projects && projects[0] === 'warn') [problem, projects] = [projects[1], null];
     r.line(problem ? 'warn' : 'ok', `source "${src.name}" (${src.kind}): ${problem || sourceWhere(src)}`);
+    if (projects) r.line(projects[0], `source "${src.name}" (${src.kind}): ${projects[1]}`);
   }
+  const notInEnv = projectsNotInEnv(cfg);
+  if (notInEnv) r.line('info', notInEnv);
 
   const db = sqliteOk ? doctorIndex(r, cfg, store) : null;
+  // The index is closed before the slow checks (pattern probes, three hook runs): on Windows an open reader makes the
+  // swap of a --full fail.
+  let prompt;
   try {
-    doctorLogs(r, cfg);
-    doctorSecrets(r, cfg);
-    doctorHook(r, cfg, db);
+    prompt = samplePrompt(db);
   } finally {
     if (db) db.close();
   }
+  doctorLock(r, cfg);
+  doctorLogs(r, cfg);
+  doctorSecrets(r, cfg);
+  doctorHook(r, cfg, prompt);
   doctorSkillCut(r, cfg);
   out(`${int(r.fails)} problems, ${int(r.warns)} warnings`);
   return r.fails ? 1 : 0;
@@ -1243,12 +1372,15 @@ function cmdMiss(argv) {
 
 // runEval registers the question set as always denied and drops it from the index (section 5.1).
 function cmdEval(argv) {
-  const { opts, pos } = parseArgs(argv, { '--misses': 'bool', '--prompts': 'value', '--json': 'bool' });
+  const { opts, pos } = parseArgs(argv, {
+    '--misses': 'bool', '--prompts': 'value', '--json': 'bool', '--before-prompt': 'bool',
+  });
   if (pos.length > 1) throw new UsageError(`unexpected argument "${pos[1]}"`);
   const file = pos[0];
   if (!file && !opts.misses && opts.prompts === undefined) {
     throw new UsageError('eval needs a question file, --misses or --prompts <file>');
   }
+  if (opts.beforePrompt && opts.prompts === undefined) throw new UsageError('--before-prompt needs --prompts <file>');
   for (const f of [file, opts.prompts]) {
     if (f !== undefined && !fs.existsSync(f)) throw new Fail(`no such file: ${f}`);
   }
@@ -1258,7 +1390,10 @@ function cmdEval(argv) {
   const reports = [];
   if (file) reports.push(['eval', evalMod.runEval(cfg, path.resolve(file), evalOpts)]);
   if (opts.misses) reports.push(['misses', evalMod.runMisses(cfg, evalOpts)]);
-  if (opts.prompts !== undefined) reports.push(['prompts', evalMod.runPrompts(cfg, path.resolve(opts.prompts), evalOpts)]);
+  if (opts.prompts !== undefined) {
+    const promptOpts = { ...evalOpts, beforePrompt: opts.beforePrompt === true };
+    reports.push(['prompts', evalMod.runPrompts(cfg, path.resolve(opts.prompts), promptOpts)]);
+  }
   if (opts.json) {
     out(JSON.stringify(Object.fromEntries(reports), null, 2));
     return 0;

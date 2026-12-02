@@ -24,7 +24,10 @@ node --no-warnings "${CLAUDE_PLUGIN_ROOT}/scripts/xcue.js" index [--changed|--fu
 
 Reading the output:
 - One summary line: files walked, indexed, unchanged, copies, deleted, chunks, secret hits, errors, time.
-- `another pass is running; nothing done`: a background pass holds the lock; it is safe to try again later.
+- `another pass is running; nothing done`: a background pass holds the lock; it is safe to try again later. A lock
+  left by a pass that died clears by itself within 10 minutes; `/xcue:doctor` shows which pid holds it.
+- `new index kept as xcue.db.new` (after `--full`, mostly on Windows): another process had the index open; the next
+  pass swaps the new index in.
 - `walk bound hit`: a source has more files or deeper folders than `limits` allows; it stopped there.
 - `secret hits`: chunks holding a key-shaped secret were not indexed. `xcue verify` checks the stored index.
 - Errors also go to `<XCUE_HOME>/logs/xcue.log`. `no config`: run `xcue init` first, then edit the config.
