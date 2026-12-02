@@ -95,7 +95,8 @@ test('lsTree lists blobs with -z, unusual names intact', () => {
   }
   const ab = byPath.get('a b.md');
   assert.equal(ab.blob, blobOf('HEAD', 'a b.md'));
-  assert.equal(ab.size, Buffer.byteLength('first\nsecond\n'));
+  // ls-tree runs without -l: a size would make git read every blob (and fetch each one in a partial clone).
+  assert.equal(ab.size, null);
   assert.equal(byPath.get('link.md').mode, '120000');
   // At another ref
   const old = new Map(git.lsTree(repo, 'v1').map((i) => [i.path, i]));
@@ -166,7 +167,7 @@ test('gitEntries: include, headers, deny on <repo>/<rel>, links skipped', () => 
   const ab = entries.find((e) => e.rel === 'a b.md');
   assert.deepEqual(ab, {
     source: 'app', sourceName: 'app', kind: 'git', repo, ref: 'HEAD', rel: 'a b.md', abs: `${repo}@HEAD:a b.md`,
-    blob: blobOf('HEAD', 'a b.md'), size: Buffer.byteLength('first\nsecond\n'), isHeader: false,
+    blob: blobOf('HEAD', 'a b.md'), size: null, isHeader: false,
   });
   assert.equal(entries.find((e) => e.rel === 'docs/tool.sh').isHeader, true);
 

@@ -11,15 +11,23 @@ const MAX_BUFFER = 1024 * 1024 * 1024;
 const REDIRECTS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
   'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE'];
 
+// No network and no prompt: in a partial clone git would fetch each missing object from the remote (Git 2.44 and
+// later honour GIT_NO_LAZY_FETCH), and a fetch could ask for credentials.
 function gitEnv() {
-  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+  const env = {
+    ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never',
+  };
   for (const k of REDIRECTS) delete env[k];
   return env;
 }
 
+// git runs from Node's own folder, which always exists, not from the caller's cwd: on Windows a bare "git" is looked
+// up in the child's cwd before PATH, and the cwd of a hook or a background pass is a project folder.
+const SPAWN_CWD = path.dirname(process.execPath);
+
 function git(repo, args, opts = {}) {
   return execFileSync('git', ['-C', repo, ...args], {
-    maxBuffer: MAX_BUFFER, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: gitEnv(), ...opts,
+    maxBuffer: MAX_BUFFER, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: gitEnv(), cwd: SPAWN_CWD, ...opts,
   });
 }
 
@@ -27,17 +35,42 @@ function checkRef(ref) {
   if (typeof ref !== 'string' || ref === '' || ref.startsWith('-')) throw new Error(`invalid git ref: ${ref}`);
 }
 
-// Blobs at the ref, paths relative to the repository root. `mode` is kept so callers can skip links (120000).
+// A git source names the top folder of a repository (or a bare repository) and a ref that names a commit: ls-tree
+// paths are relative to the top folder, deny rules check <repo>/<rel>, and a pointer reads <ref>:<rel>. A subfolder
+// or a tree-ish such as main:docs would check the wrong paths and store pointers git cannot read.
+function checkSource(repo, ref) {
+  checkRef(ref);
+  let out;
+  try {
+    out = git(repo, ['rev-parse', '--show-prefix', '--is-inside-git-dir', '--is-bare-repository', '--verify', '--quiet',
+      `${ref}^{commit}`], { encoding: 'utf8' });
+  } catch (e) {
+    // --quiet: status 1 is a ref that names no commit; anything else (no repository) keeps git's own message.
+    if (e.status === 1) throw new Error(`git ref "${ref}" does not name a commit in ${repo}`);
+    throw e;
+  }
+  const [prefix, inGitDir, bare] = out.split('\n');
+  if (prefix) {
+    throw new Error(`git source ${repo} is a subfolder (${prefix}) of its repository: name the repository's top folder `
+      + `and choose files with include globs such as "${prefix}**/*.md"`);
+  }
+  if (inGitDir === 'true' && bare !== 'true') {
+    throw new Error(`git source ${repo} is a .git folder: name the repository's top folder`);
+  }
+}
+
+// Blobs at the ref, paths relative to the repository root. `mode` is kept so callers can skip links (120000). The
+// size stays unknown (null): ls-tree -l reads every blob, which in a partial clone fetches each one from the remote.
 function lsTree(repo, ref = 'HEAD') {
   checkRef(ref);
-  const out = git(repo, ['ls-tree', '-r', '-l', '-z', '--full-tree', ref], { encoding: 'utf8' });
+  const out = git(repo, ['ls-tree', '-r', '-z', '--full-tree', ref], { encoding: 'utf8' });
   const items = [];
   for (const rec of out.split('\0')) {
     const tab = rec.indexOf('\t');
     if (tab < 0) continue;
-    const [mode, type, blob, size] = rec.slice(0, tab).trim().split(/\s+/);
+    const [mode, type, blob] = rec.slice(0, tab).trim().split(/\s+/);
     if (type !== 'blob') continue;
-    items.push({ blob, size: Number(size), path: rec.slice(tab + 1), mode });
+    items.push({ blob, size: null, path: rec.slice(tab + 1), mode });
   }
   return items;
 }
@@ -128,6 +161,7 @@ function gitEntries(src, deny, stats) {
     }
     return false;
   };
+  checkSource(src.repo, ref);
   const out = [];
   for (const item of lsTree(src.repo, ref)) {
     if (item.mode === '120000') continue;
@@ -146,4 +180,4 @@ function gitEntries(src, deny, stats) {
   return out;
 }
 
-module.exports = { lsTree, catFiles, commitTimes, gitEntries };
+module.exports = { lsTree, catFiles, commitTimes, gitEntries, checkSource };

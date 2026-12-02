@@ -1,8 +1,8 @@
 'use strict';
-// Incremental transcript scan for changed-since-read (sections 2.2, 6.5): which files this session read or wrote,
-// and which skills it loaded, with the time of each. Transcripts can be hundreds of MB, so the scan works on bytes
-// and parses only the lines that can matter: assistant lines holding a "tool_use" block, and result lines that
-// answer a tool_use it is waiting for.
+// Incremental transcript scan for changed-since-read (sections 2.2, 6.5): which files this session read and which
+// skills it loaded, with the time of the last read or write of each. Transcripts can be hundreds of MB, so the scan
+// works on bytes and parses only the lines that can matter: assistant lines holding a "tool_use" block, and result
+// lines that answer a tool_use it is waiting for.
 
 const fs = require('fs');
 const os = require('os');
@@ -14,6 +14,8 @@ const READ_BYTES = 8 * 1024 * 1024;
 const FILE_KEYS = {
   Read: 'file_path', Write: 'file_path', Edit: 'file_path', MultiEdit: 'file_path', NotebookEdit: 'notebook_path',
 };
+// Candidates are paths the session read or loaded (section 2.2); a write only moves the time of a path read before.
+const WRITES = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 
 const NL = 0x0a;
 const QUOTE = 0x22;
@@ -63,12 +65,14 @@ function skillName(v) {
   return name;
 }
 
+// On a name in both folders Claude Code loads the personal skill (checked in 2.1.334): its personal folder is
+// $CLAUDE_CONFIG_DIR, else ~/.claude, and its skills come before the project's.
 function skillPath(name, ctx) {
   if (ctx.skillPaths.has(name)) return ctx.skillPaths.get(name);
   let found = null;
-  for (const base of [ctx.cwd, ctx.home]) {
-    if (!base) continue;
-    const p = path.join(base, '.claude', 'skills', name, 'SKILL.md');
+  for (const dir of [ctx.configDir, ctx.cwd && path.join(ctx.cwd, '.claude')]) {
+    if (!dir) continue;
+    const p = path.join(dir, 'skills', name, 'SKILL.md');
     if (fs.existsSync(p)) { found = p; break; }
   }
   ctx.skillPaths.set(name, found);
@@ -81,7 +85,9 @@ function targetOf(block, ctx) {
   const key = FILE_KEYS[block.name];
   if (key) {
     const p = input[key];
-    return typeof p === 'string' && p ? { file: path.resolve(ctx.cwd, p) } : null;
+    if (typeof p !== 'string' || !p) return null;
+    const file = path.resolve(ctx.cwd, p);
+    return WRITES.has(block.name) ? { file, write: true } : { file };
   }
   if (block.name === 'Skill') {
     const name = skillName(input.skill);
@@ -94,11 +100,33 @@ function bump(map, key, ms) {
   if (!(map[key] >= ms)) map[key] = ms;
 }
 
+// A path read or loaded before (a key of state.touched). On win32, where paths are case-insensitive, a path under
+// another letter case (a lower-case drive letter in Claude's tool input) finds the key it was stored under; the
+// folded map is built from the saved keys on the first miss and then kept up to date by touch().
+function touchedKey(ctx, file) {
+  const { touched } = ctx.state;
+  if (Object.hasOwn(touched, file)) return file;
+  if (process.platform !== 'win32') return null;
+  if (!ctx.folded) {
+    ctx.folded = new Map();
+    for (const k of Object.keys(touched)) ctx.folded.set(k.toLowerCase(), k);
+  }
+  return ctx.folded.get(file.toLowerCase()) || null;
+}
+
+function touch(ctx, key, ms) {
+  bump(ctx.state.touched, key, ms);
+  if (ctx.folded) ctx.folded.set(key.toLowerCase(), key);
+}
+
 function record(ctx, t, ms) {
   if (!Number.isFinite(ms)) return;
   const { state, stats } = ctx;
   if (t.file) {
-    bump(state.touched, t.file, ms);
+    // A write only moves the time of a path read before, under the spelling it was read with.
+    const key = t.write ? touchedKey(ctx, t.file) : t.file;
+    if (!key) return;
+    touch(ctx, key, ms);
     stats.touches++;
     return;
   }
@@ -106,7 +134,7 @@ function record(ctx, t, ms) {
   if (!p) return;
   const prev = state.skills[t.skill];
   state.skills[t.skill] = { path: p, ms: prev && prev.path === p && prev.ms > ms ? prev.ms : ms };
-  bump(state.touched, p, ms);
+  touch(ctx, p, ms);
   stats.skills++;
 }
 
@@ -182,7 +210,7 @@ function nonNeg(v, dflt) {
 }
 
 // Scan file from state.offset and record into state.touched ({abs: ms}) and state.skills ({name: {path, ms}}).
-// opts: {cwd, home, budgetMs, firstBytes, readBytes}; only cwd is normally given. Returns
+// opts: {cwd, home, configDir, budgetMs, firstBytes, readBytes}; only cwd is normally given. Returns
 // {start, offset, bytes, parsed, touches, skills, stopped: 'eof' | 'budget' | 'missing'}.
 function scan(file, state, opts = {}) {
   const t0 = Date.now();
@@ -192,8 +220,9 @@ function scan(file, state, opts = {}) {
   if (!state.skills || typeof state.skills !== 'object') state.skills = {};
   const stats = { start: 0, offset: 0, bytes: 0, parsed: 0, touches: 0, skills: 0, stopped: 'eof' };
   const ctx = {
-    state, stats, pending: new Map(), skillPaths: new Map(),
-    cwd: opts.cwd || process.cwd(), home: opts.home || os.homedir(),
+    state, stats, pending: new Map(), skillPaths: new Map(), folded: null,
+    cwd: opts.cwd || process.cwd(),
+    configDir: opts.configDir || process.env.CLAUDE_CONFIG_DIR || path.join(opts.home || os.homedir(), '.claude'),
     deadline: t0 + nonNeg(opts.budgetMs, BUDGET_MS),
   };
   let offset = Number.isSafeInteger(state.offset) && state.offset > 0 ? state.offset : 0;

@@ -17,11 +17,12 @@ function elapsedMs() {
 
 // The same rules as eval.speak, which `xcue eval --prompts` uses to predict this hook; keep the two in step.
 // eval.js is not required here because it loads the indexer, which a prompt rarely needs.
+// The seen-set holds pointer.key (no cwd in it): the session's cwd moves with a cd, the location does not.
 function choose(cfg, res, state, cwd, pointer) {
   const given = new Set(state.pointers);
   let cands = res.hits
-    .map((hit, i) => ({ hit, rank: i + 1, item: pointer.display(hit, cwd) }))
-    .filter((c) => !given.has(c.item));
+    .map((hit, i) => ({ hit, rank: i + 1, item: pointer.display(hit, cwd), key: pointer.key(hit) }))
+    .filter((c) => !given.has(c.key));
   if (!cands.length) return { silent: 'seen' };
   if (state.chars >= cfg.hook.epochCapChars) {
     cands = cands.filter((c) => c.hit.exactId);
@@ -74,7 +75,13 @@ async function main() {
 
   const query = require('./lib/query');
   const pointer = require('./lib/pointer');
-  const res = query.run(cfg, input.prompt, { mode: 'hook', k: cfg.hook.k });
+  // Freshness (section 5.8, item 3) checks the files of the hits this prompt would show, after the seen-set and the
+  // epoch cap, not the first k overall.
+  const shown = (r) => {
+    const said = choose(cfg, r, state, cwd, pointer);
+    return said.picks ? said.picks.map((c) => c.hit) : [];
+  };
+  const res = query.run(cfg, input.prompt, { mode: 'hook', k: cfg.hook.k, shown });
   // Counts only: forms, rare and typo hold prompt words.
   rec.forms = res.forms.length;
   rec.rare = res.rare.length;
@@ -83,13 +90,15 @@ async function main() {
   if (said.silent) return finish(said.silent);
 
   // Saved before printing: a failed save prints nothing, as any error must.
-  for (const c of said.picks) state.pointers.push(c.item);
+  for (const c of said.picks) state.pointers.push(c.key);
   state.chars += said.line.length;
   seen.save(cfg.indexDir, state);
-  // The off arm of an A/B run computes, records and logs the same, and prints nothing.
+  // The off arm of an A/B run computes, records and logs the same, and prints nothing: its record keeps the pointers
+  // it would have given (for counterfactual opens), injects 0 characters and keeps the line length as wouldChars.
   if (arm === 'on') await hookio.emit('UserPromptSubmit', said.line);
   rec.pointers = said.picks.map((c) => logPointer(c.item, c.hit, c.rank));
-  rec.chars = said.line.length;
+  if (arm === 'on') rec.chars = said.line.length;
+  else rec.wouldChars = said.line.length;
   return finish(null);
 }
 

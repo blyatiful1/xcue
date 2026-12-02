@@ -83,7 +83,9 @@ With no scopes the hook is active nowhere. With no index it is silent.
 ## Config
 
 `<XCUE_HOME>/config.json`. `XCUE_HOME` defaults to `~/.xcue` (`%USERPROFILE%\.xcue` on Windows). `~` is expanded
-in every path. Keys left out take their defaults.
+in every path. Keys left out take their defaults. Every path must be absolute after `~` expansion; a relative path,
+a value of the wrong type or a number out of range is a config error that `xcue doctor` shows as `FAIL`, and the key
+takes its default (a source or list entry with a bad path is dropped).
 
 ```json
 {
@@ -137,19 +139,26 @@ in every path. Keys left out take their defaults.
 
 **Sources:**
 
-- `dir`: `root`; `recursive` (default `false`); `include`; `includeDirs` (globs for subfolders at the root only);
+- `dir`: `root`; `recursive` (default `false`); `include`; `includeDirs` (globs for subfolders at the root only;
+  needs `recursive: true` and is ignored without it, which `xcue doctor` warns about);
   `headers` (script globs whose leading comment block is indexed, never the body); `sourceByName`
   (`{"glob": "name"}` gives matching files another source name, which record rules can target).
 - `file`: `path`.
 - `git`: `repo`, `ref` (default `HEAD`), `include`, `headers`. Files are read from the object store at that ref;
-  the checkout is never changed.
+  the checkout is never changed. `repo` is the repository's top folder (for a subfolder, use `include` globs such as
+  `"docs/**/*.md"`) and `ref` names a commit (a branch, tag or commit id, not `HEAD:docs`); otherwise the pass
+  reports an error and `xcue doctor` warns.
+
+Files are read as UTF-8, or as UTF-16LE when they start with its byte order mark, as Claude Code's Read does, so line
+numbers match. A pass never deletes docs it could not see: those beyond a walk bound, in a folder it could not read,
+under a root that is missing (an unmounted drive) or in a git source whose listing failed.
 
 **Default deny entries** (`deny.useDefaults: false` drops them): `nameAny` `*secret*`, `*transcript*`; `dirNames`
 `secrets`, `keys`, `.git`, `node_modules`, `tmp`, `build`, `archive*`, `backup*`; `fileNames` `.env*`, `*.pem`,
 `*.key`, `*token*`, `*credential*`, `rclone.conf`, `*.vtt`, `*.srt`. **Always denied**, whatever the config says:
-`XCUE_HOME`, the index folder, `~/.claude/projects` (session transcripts) and every question set named in
-`xcue eval`. Deny answer keys of blind reviews and big data folders up front. Symlinks and junctions are never
-followed.
+`XCUE_HOME`, the index folder, `~/.claude/projects` and `$CLAUDE_CONFIG_DIR/projects` (session transcripts) and
+every question set named in `xcue eval`. Deny answer keys of blind reviews and big data folders up front. Symlinks
+and junctions are never followed.
 
 **Records:**
 
@@ -167,12 +176,14 @@ is indexed one top-level item per unit, all dated by the stamp; the rule applies
 
 **Secrets.** Before a chunk is stored, its title, heading and text are scanned for key-shaped secrets (private
 keys, GitHub, Anthropic, OpenAI, AWS, Slack, Google keys, client secrets, JWTs). A hit drops the chunk and records
-the doc, line and pattern name, never the value. Prose that only names a key format stays findable.
+the doc, line and pattern name, never the value. A chunk inside a private-key block is dropped too, even when none of
+its lines looks like a key. Prose that only names a key format stays findable.
 
 ## Scopes and privacy
 
-The hook gives pointers to whatever session runs in a scoped folder, so choose scopes and sources accordingly. Which docs are indexed (`sources`) is independent of where the hook runs (`scopes`). Who may
-use the index is your decision. The index, the logs and the config stay on your machine.
+The hook gives pointers to whatever session runs in a scoped folder, so choose scopes and sources accordingly. Which
+docs are indexed (`sources`) is independent of where the hook runs (`scopes`). Who may use the index is your
+decision. The index, the logs and the config stay on your machine.
 
 ## What the session sees
 
@@ -198,10 +209,11 @@ Which prompts are searched:
 | everything else (typed prompts, scheduled wake-ups) | searched |
 
 **After a compaction** (SessionStart, source `compact`, main session only): one line naming indexed docs that this
-session read (Read, or loaded as a skill) before the compaction and that changed since, at most
-`compact.maxPaths`: `xcue changed since you read them: skills/release/SKILL.md · notes/RULINGS-0.9.0.md`. For a
-skill file longer than `compact.skillCutChars`, it also points at the lines after the cut, which the kept copy
-lost. Nothing is printed when nothing changed.
+session read (Read, or loaded as a skill) before the compaction and that changed since, at most `compact.maxPaths`:
+`xcue changed since you read them: skills/release/SKILL.md · notes/RULINGS-0.9.0.md`. For a skill longer than
+`compact.skillCutChars`, it also points at the lines after the cut, which the kept copy lost (Claude Code cuts the
+copy it keeps of a skill at about that many characters, its header line included). A skill name is looked up in your
+personal skills first, then in the project's, as Claude Code does. Nothing is printed when nothing changed.
 
 **Explicit search** (`xcue find`, `/xcue:find`): ranked hits with heading and a 600-character snippet, both read
 live from the file, e-mails masked. The last line is always: "Hits are pointers, not facts: open the file at the
@@ -246,15 +258,16 @@ xcue eval [<file>] [--misses] [--prompts <file>] [--json]
 | Command | Does |
 |---|---|
 | `init` | writes the config template to `XCUE_HOME`; `--force` overwrites an existing config |
-| `index` | updates the index (`--changed`, the default), rebuilds it into `xcue.db.new` and swaps it in (`--full`), or prints what a pass would read with the deny counts per rule and reads nothing (`--list`) |
-| `find` | ranked hits (default 8) with heading and snippet; `--exact` needs every word as a whole token |
-| `doctor` | Node and SQLite versions, FTS5 and tokenizer check, config errors, scopes, missing sources, index size and age, doc and chunk counts, deny counts, walk bounds hit, record and header rule matches, FTS error count, slow `secrets.extra` patterns, hook latency of a sample query; `--names` lists weak doc names |
-| `verify` | checks every stored doc against the current deny rules and re-reads every indexed line range to scan it for secrets; prints doc, lines and pattern, never the value |
+| `index` | updates the index (`--changed`, the default), rebuilds it into `xcue.db.new` and swaps it in (`--full`; the old index is kept when the walk could not see every doc it holds), or prints what a pass would read with the deny counts per rule and reads nothing (`--list`); `--limit-files N` indexes at most N files as a trial run and keeps the docs not seen (with `--changed` only) |
+| `find` | ranked hits (default 8) with heading and snippet; `--exact` needs every word as a whole token; `--path` matches part of the path, case-insensitively, with `/` or `\` |
+| `doctor` | Node and SQLite versions, FTS5 and tokenizer check, config errors and warnings, scopes, missing sources, sources that are links, git sources whose `repo` is not the top folder or whose `ref` names no commit, index size and age, doc and chunk counts, deny counts, walk bounds hit, the files each record and header rule matched, FTS error count, `secrets.extra` patterns that are invalid, match the empty string or are slow, hook latency of a sample query; `--names` lists weak doc names |
+| `verify` | checks every stored doc against the current deny rules and re-reads every indexed line range to scan it for secrets, and flags a range that overlaps a private-key block; prints doc, lines and pattern, never the value; a doc it cannot read fails the check, one deleted since the last pass is only listed |
 | `stats` | from the pointer log and the transcripts: calls and how often the hook spoke per prompt kind, silence reasons, characters per epoch, pointers opened, latency, A/B arms |
 | `miss` | appends `YYYY-MM-DD \| question \| path:lines \| how found` to `<XCUE_HOME>/MISSES.md` |
 | `eval` | retrieval eval of a question set; `--misses` reruns `MISSES.md`; `--prompts` dry-runs the hook over real prompts |
 
-Exit codes: 0 success, 1 findings (`verify`, a `FAIL` in `doctor`) or errors, 2 usage errors.
+Exit codes: 0 success, 1 findings (`verify`, also when it could not read a doc; a `FAIL` in `doctor`) or errors,
+2 usage errors.
 
 ## Keeping the index fresh
 
@@ -262,8 +275,9 @@ Exit codes: 0 success, 1 findings (`verify`, a `FAIL` in `doctor`) or errors, 2 
    it inline. If the index is busy, the path goes to `<indexDir>/pending` and the next pass takes it.
 2. **At session start** (`startup`, `resume`, `clear`): a background `xcue index --changed --quiet`, unless a pass
    is running or the last one ended less than 10 minutes ago.
-3. **At query time:** the files of the top hits are checked; a changed file under 1 MB is reindexed and the query
-   runs again, a file that is gone is dropped.
+3. **At query time:** the files of the hits about to be shown are checked; a changed file under 1 MB is reindexed and
+   the query runs again, a file that is gone is dropped. If the index is busy or a `--full` rebuild is running, the
+   paths go to `<indexDir>/pending` instead; a prompt never waits on a pass.
 4. **Optional nightly run**, which the plugin never installs:
 
    cron (Linux, macOS), with absolute paths because cron's `PATH` is short:
@@ -281,7 +295,9 @@ Exit codes: 0 success, 1 findings (`verify`, a `FAIL` in `doctor`) or errors, 2 
    Set `XCUE_HOME` in the job's environment if you do not use `~/.xcue`.
 
 Files written by shell commands (here-documents, `sed -i`) are not seen by the post-edit hook; items 2 to 4 cover
-them. `xcue index --full` rebuilds without a gap: searches use the old index until the new one is swapped in.
+them. `xcue index --full` rebuilds without a gap: searches use the old index until the new one is swapped in. When
+the walk cannot see docs the index holds (a missing root, a failed git listing, an unreadable file), `--full` keeps
+the old index, says so and exits 1.
 
 ## Measurement
 
@@ -289,12 +305,13 @@ Decide first what number would change a decision.
 
 **Pointer log.** `<XCUE_HOME>/logs/pointers.jsonl` gets one JSON line per in-scope hook call, silent or not: the time
 (UTC), session id, epoch, prompt kind, silence reason, the number of query forms and rare forms, each pointer (path,
-lines, rank), characters injected, latency and the A/B arm. It never holds prompt words. Errors go to
+lines, rank), characters injected, latency and the A/B arm. A record of the A/B off arm has 0 characters injected and
+the length of the line it would have given as `wouldChars`. It never holds prompt words. Errors go to
 `<XCUE_HOME>/logs/xcue.log`; FTS errors are logged as `fts-error`. Both files rotate to `.1` past 10 MB.
 
-**`xcue stats [--days N]`** reads the pointer log and the session transcripts under `~/.claude/projects`. A pointer
-counts as opened when the transcript shows a Read or Grep on that doc, or a Bash command naming it, after the call
-that gave it and before the next compaction.
+**`xcue stats [--days N]`** reads the pointer log and the session transcripts under `$CLAUDE_CONFIG_DIR/projects`
+when that is set, else `~/.claude/projects`. A pointer counts as opened when the transcript shows a Read or Grep on
+that doc, or a Bash command naming it, after the call that gave it and before the next compaction.
 
 **`xcue eval <file>`** runs a question set:
 
@@ -317,11 +334,14 @@ xcue miss "how is a release tagged?" notes/HOWTO-RELEASE.md:12-30 "grep for tag"
 `xcue eval --misses` reruns them. Set the number of misses that triggers a rethink before the first run.
 
 **Real prompts.** `xcue eval --prompts <file or folder>` dry-runs the hook over prompts extracted from transcripts
-(`.jsonl`): how often it would speak by prompt kind, characters per epoch, and search and hook-process latency. Keep
-such extracts local.
+(`.jsonl`): how often it would speak by prompt kind, characters per epoch, and search and hook-process latency. As
+the hook does, it stays silent for a prompt whose folder is outside every scope (`out-of-scope`); a prompt with no
+known folder counts as in scope. Keep such extracts local.
 
 **A/B.** With `hook.ab: true`, half of the sessions, chosen by a hash of the session id, get no pointers; the arm is
-logged with every record, and `xcue stats` reports the arms side by side.
+logged with every record, and `xcue stats` reports the arms side by side. The off arm never counts as spoken (silence
+reason `ab-off`) or in the totals; its line says how often it would have spoken and how many characters it would
+have injected.
 
 ## Turning it off
 

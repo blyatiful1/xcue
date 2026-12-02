@@ -20,7 +20,8 @@ const BLANK = /^\s*$/;
 const TITLE2 = /^## /;
 const TOP_ITEM = /^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/;
 const INDENTED = /^[ \t]/;
-const ANY_FENCE = /^\s*(`{3,}|~{3,})/;
+// Like chunk.FENCE at any indentation: a backtick fence's info string may not hold a backtick.
+const ANY_FENCE = /^\s*(`{3,}(?![^`]*`)|~{3,})/;
 
 const reCache = new Map();
 
@@ -121,6 +122,8 @@ function splitUnit(unit, chars) {
         let b = ls.length - 1;
         while (a < b && BLANK.test(ls[a])) a++;
         while (b > a && BLANK.test(ls[b])) b--;
+        // A piece of only blank lines (between two long lines) is dropped, like a blank single line.
+        if (a === b && BLANK.test(ls[a])) continue;
         out.push({ ...p, start: p.start + a, end: p.start + b, text: ls.slice(a, b + 1).join('\n') });
         continue;
       }

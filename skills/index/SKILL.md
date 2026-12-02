@@ -1,7 +1,7 @@
 ---
 name: index
 description: Build or update the xcue full-text index of the user's local Markdown docs, rebuild it, or list what it would read. Use when the user asks to index or reindex their docs, after many docs were written or moved by shell commands, or when xcue find reports no index.
-argument-hint: [--changed|--full|--list] [--limit-files N]
+argument-hint: "[--changed|--full|--list] [--limit-files N]"
 ---
 
 # xcue index
@@ -19,7 +19,8 @@ node --no-warnings "${CLAUDE_PLUGIN_ROOT}/scripts/xcue.js" index [--changed|--fu
 - `--full`: builds a fresh index next to the old one and swaps it in when done; searches keep working meanwhile.
 - `--list`: reads nothing. Prints every file a pass would read, the deny counts per rule and the record and header
   rule matches. Use it to check a new source or deny rule before indexing.
-- `--limit-files N`: index at most N files (a trial run); docs not seen are then kept.
+- `--limit-files N`: index at most N files (a trial run); docs not seen are then kept. It works with `--changed`
+  only: `--full --limit-files` is refused, since a rebuild from N files would drop every other doc.
 
 Reading the output:
 - One summary line: files walked, indexed, unchanged, copies, deleted, chunks, secret hits, errors, time.

@@ -18,9 +18,14 @@ let file;
 let saved;
 
 beforeEach(() => {
-  saved = { XCUE_HOME: process.env.XCUE_HOME, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  saved = {
+    XCUE_HOME: process.env.XCUE_HOME, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE,
+    CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+  };
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'xcue-'));
-  // Personal skills resolve under os.homedir(), which follows HOME: keep it inside the temporary folder.
+  // Personal skills resolve under $CLAUDE_CONFIG_DIR, else os.homedir(), which follows HOME: keep them inside the
+  // temporary folder.
+  delete process.env.CLAUDE_CONFIG_DIR;
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   process.env.XCUE_HOME = path.join(home, '.xcue');
@@ -82,13 +87,18 @@ function skill(base, name) {
   return p;
 }
 
-test('records reads, writes, edits and skills at the time of their result', () => {
+test('records reads and skills at the time of their result; writes only move the time of a path read', () => {
   const release = skill(cwd, 'release');
   const ops = skill(home, 'ops');
-  const both = skill(cwd, 'both');
-  skill(home, 'both');
+  skill(cwd, 'both');
+  // On a name in both folders Claude Code loads the personal skill.
+  const both = skill(home, 'both');
   write(
     prompt('read the spec', 0),
+    use('toolu_00', 'Read', { file_path: '/abs/D.md' }, 0.2),
+    result('toolu_00', 0.4),
+    use('toolu_0a', 'Read', { file_path: '/abs/E.ipynb' }, 0.6),
+    result('toolu_0a', 0.8),
     use('toolu_01', 'Read', { file_path: '/abs/notes/A.md' }, 1),
     result('toolu_01', 2),
     use('toolu_02', 'Write', { file_path: 'notes/B.md', content: 'x' }, 3),
@@ -131,9 +141,9 @@ test('records reads, writes, edits and skills at the time of their result', () =
   assert.equal(r.stopped, 'eof');
   assert.equal(st.offset, fs.statSync(file).size);
   assert.equal(r.offset, st.offset);
+  // B.md was only written and C.md's edit failed: neither was read, so neither is a candidate.
   assert.deepEqual(st.touched, {
     '/abs/notes/A.md': T0 + 32000,
-    [path.join(cwd, 'notes', 'B.md')]: T0 + 4000,
     '/abs/D.md': T0 + 8000,
     '/abs/E.ipynb': T0 + 10000,
     [release]: T0 + 12000,
@@ -162,7 +172,7 @@ test('incremental scans read only what was appended', () => {
   const size1 = fs.statSync(file).size;
   assert.equal(r1.start, 0);
   assert.equal(st.offset, size1);
-  append(use('t2', 'Edit', { file_path: '/abs/B.md' }, 3), result('t2', 4));
+  append(use('t2', 'Read', { file_path: '/abs/B.md' }, 3), result('t2', 4));
   const r2 = transcript.scan(file, st, { cwd });
   assert.equal(r2.start, size1);
   assert.equal(r2.bytes, fs.statSync(file).size - size1);
@@ -201,7 +211,7 @@ test('a tool_use whose result is not written yet is picked up with the result ti
   write(
     prompt('go', 0),
     use('t1', 'Read', { file_path: '/abs/A.md' }, 1), result('t1', 2),
-    use('t2', 'Write', { file_path: '/abs/W.md', content: 'x' }, 3),
+    use('t2', 'Write', { file_path: '/abs/A.md', content: 'x' }, 3),
     prompt('meanwhile', 4),
   );
   const st = seen.load(cfg.indexDir, 's1');
@@ -209,11 +219,10 @@ test('a tool_use whose result is not written yet is picked up with the result ti
   const lines = fs.readFileSync(file, 'utf8').split('\n');
   const at = Buffer.byteLength(lines.slice(0, 3).join('\n') + '\n');
   assert.equal(r1.offset, at);
-  assert.equal(st.touched['/abs/W.md'], undefined);
+  assert.equal(st.touched['/abs/A.md'], T0 + 2000);
   append(result('t2', 9));
   transcript.scan(file, st, { cwd });
-  assert.equal(st.touched['/abs/W.md'], T0 + 9000);
-  assert.equal(st.touched['/abs/A.md'], T0 + 2000);
+  assert.equal(st.touched['/abs/A.md'], T0 + 9000);
   assert.equal(st.offset, fs.statSync(file).size);
 });
 

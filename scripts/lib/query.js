@@ -3,6 +3,7 @@
 // heading and snippet that find shows.
 
 const fs = require('fs');
+const path = require('path');
 const store = require('./store');
 const qt = require('./query-tokens');
 const { pieces, termList } = require('./terms');
@@ -17,7 +18,7 @@ const FTS_LIMIT_FILTERED = 1000;
 const MAX_FORMS = 32;
 const MIN_RARE_DF = 20;
 const REFRESH_MAX_BYTES = 1024 * 1024;
-const REFRESH_BUSY_MS = 500;
+const REFRESH_BUSY_MS = 50;
 const FIND_K = 8;
 const SNIPPET_CHARS = 600;
 const TYPO_MIN_LETTERS = 5;
@@ -39,8 +40,10 @@ function stmts(db) {
     s = {
       df: db.prepare('SELECT n FROM df WHERE term = ?'),
       fts: db.prepare('SELECT rowid, bm25(fts) AS s FROM fts WHERE fts MATCH ? ORDER BY s LIMIT ?'),
-      // The second MATCH (rare forms, id forms) only over the candidates of the first.
-      within: db.prepare('SELECT rowid FROM fts WHERE fts MATCH ? AND rowid IN (SELECT value FROM json_each(?))'),
+      // The second MATCH (rare forms, id forms) over the rowid range of the candidates of the first, intersected
+      // with the candidates in JS. A rowid list (IN, =) would make FTS5 set up the whole MATCH once per candidate;
+      // one scan reads the same posting lists the first MATCH read, once.
+      within: db.prepare('SELECT rowid FROM fts WHERE fts MATCH ? AND rowid BETWEEN ? AND ?'),
       hit: db.prepare(HIT_SQL),
       vocab: db.prepare('SELECT doc FROM vocab WHERE term = ?'),
       near: db.prepare('SELECT term, n FROM df WHERE term >= ? AND term < ? AND length(term) BETWEEN ? AND ?'),
@@ -150,16 +153,34 @@ function cmpRows(a, b) {
     || a.order - b.order;
 }
 
+// --path compares with either separator and without letter case: file doc paths hold backslashes on Windows, git doc
+// paths (repo@ref:docs/x.md) forward slashes after the colon, and the skill and README write sub/plan.
+function slashed(s) {
+  return String(s).replace(/\\/g, '/').toLowerCase();
+}
+
 function passesFilters(c, opts) {
   if (opts.since && !(c.date && comparable(c.date) >= comparable(String(opts.since)))) return false;
-  if (opts.pathPart && !String(c.path).toLowerCase().includes(String(opts.pathPart).toLowerCase())) return false;
+  if (opts.pathPart && !slashed(c.path).includes(slashed(opts.pathPart))) return false;
   if (opts.source && c.source !== opts.source) return false;
   return true;
 }
 
+// The candidates' chunk ids that match query.
 function withinIds(s, query, cands) {
-  const ids = JSON.stringify(cands.map((c) => c.chunkId));
-  return new Set(s.within.all(query, ids).map((r) => Number(r.rowid)));
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const c of cands) {
+    if (c.chunkId < lo) lo = c.chunkId;
+    if (c.chunkId > hi) hi = c.chunkId;
+  }
+  const want = new Set(cands.map((c) => c.chunkId));
+  const out = new Set();
+  for (const r of s.within.all(query, lo, hi)) {
+    const id = Number(r.rowid);
+    if (want.has(id)) out.add(id);
+  }
+  return out;
 }
 
 function toHit(c) {
@@ -289,13 +310,26 @@ function staleFiles(hits) {
   return out;
 }
 
+// Paths the index could not take now go to <indexDir>/pending, which the next pass (or the swap) drains.
+function pend(cfg, indexer, paths) {
+  try {
+    fs.mkdirSync(cfg.indexDir, { recursive: true });
+    fs.appendFileSync(indexer.pendingPath(cfg.indexDir), paths.map((p) => p + '\n').join(''));
+  } catch (e) {
+    log.error(cfg.xcueHome, 'query-refresh', e);
+  }
+}
+
 // Reindexes or removes stale hits inline. true when the index changed, so the search should run again.
 function refresh(cfg, hits) {
   const todo = staleFiles(hits);
   if (!todo.length) return false;
   const indexer = require('./indexer');
   // A --full build is about to swap its own file in; writes to xcue.db now would be lost.
-  if (indexer.building(cfg.indexDir)) return false;
+  if (indexer.building(cfg.indexDir)) {
+    pend(cfg, indexer, todo);
+    return false;
+  }
   let db = null;
   let changed = false;
   try {
@@ -306,14 +340,17 @@ function refresh(cfg, hits) {
       if (status !== 'unchanged' && status !== 'skipped') changed = true;
     }
   } catch (e) {
-    // A busy index only means the hit stays as indexed until the next pass.
-    if (!store.isBusy(e)) log.error(cfg.xcueHome, 'query-refresh', e);
+    // A busy index only means the hit stays as indexed until the pending path is drained.
+    if (store.isBusy(e)) pend(cfg, indexer, todo);
+    else log.error(cfg.xcueHome, 'query-refresh', e);
   } finally {
     if (db) db.close();
   }
   return changed;
 }
 
+// opts as search, plus fresh (false: no freshness check) and shown(res) → the hits the caller will show, whose files
+// are the ones checked (default: the first k). The prompt hook passes its seen-set and epoch-cap choice.
 function run(cfg, text, opts = {}) {
   const mode = opts.mode === 'hook' ? 'hook' : 'find';
   const db = store.openRead(store.dbPath(cfg));
@@ -322,7 +359,8 @@ function run(cfg, text, opts = {}) {
     let res = search(db, cfg, text, opts);
     if (opts.fresh !== false && !log.isDry() && res.hits.length) {
       const k = Number.isInteger(opts.k) && opts.k > 0 ? opts.k : mode === 'hook' ? hookOpts(cfg).k : FIND_K;
-      if (refresh(cfg, res.hits.slice(0, k))) res = search(db, cfg, text, opts);
+      const top = typeof opts.shown === 'function' ? opts.shown(res) : res.hits.slice(0, k);
+      if (Array.isArray(top) && top.length && refresh(cfg, top)) res = search(db, cfg, text, opts);
     }
     return res;
   } finally {
@@ -338,19 +376,25 @@ const GIT_REDIRECTS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT
 function readGitDoc(hit) {
   const ref = hit.ref || 'HEAD';
   if (!hit.repo || !hit.relpath || ref.startsWith('-')) return null;
-  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+  // As git.js: no lazy fetch in a partial clone, no credential prompt, and git run from Node's folder (on Windows a
+  // bare "git" is looked up in the cwd before PATH).
+  const env = {
+    ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never',
+  };
   for (const k of GIT_REDIRECTS) delete env[k];
   // Loaded here: child_process costs a prompt hook about 3 ms, and only find reads git docs.
   const { execFileSync } = require('child_process');
-  return execFileSync('git', ['-C', hit.repo, 'cat-file', 'blob', `${ref}:${hit.relpath}`], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env, maxBuffer: 512 * 1024 * 1024,
+  const buf = execFileSync('git', ['-C', hit.repo, 'cat-file', 'blob', `${ref}:${hit.relpath}`], {
+    stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env, maxBuffer: 512 * 1024 * 1024,
+    cwd: path.dirname(process.execPath),
   });
+  return chunk.decodeText(buf);
 }
 
 function readDoc(hit) {
   try {
-    const text = hit.kind === 'git' ? readGitDoc(hit) : fs.readFileSync(hit.path, 'utf8');
-    return text === null ? null : text.replace(/^﻿/, '');
+    // Decoded as the indexer decodes it, so the line numbers are the same.
+    return hit.kind === 'git' ? readGitDoc(hit) : chunk.decodeText(fs.readFileSync(hit.path));
   } catch {
     return null;
   }

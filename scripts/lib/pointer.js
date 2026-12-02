@@ -38,6 +38,12 @@ function display(hit, cwd) {
   return `${doc}:${int(hit.start)}-${int(hit.end)}`;
 }
 
+// The seen-set key (section 6.5): the location without the cwd, so a pointer given before the session's cwd moved
+// is still known. 'abs path:first-last'; git as in display.
+function key(hit) {
+  return display(hit, '');
+}
+
 // prefix + items joined with ' · ', at most maxChars in all. An item that does not fit is dropped and later
 // (shorter) ones are still tried. null when no item fits.
 function line(prefix, items, maxChars) {
@@ -53,4 +59,4 @@ function line(prefix, items, maxChars) {
   return body ? pre + body : null;
 }
 
-module.exports = { PREFIX_PROMPT, PREFIX_CHANGED, PREFIX_CUT, SEP, display, docDisplay, line };
+module.exports = { PREFIX_PROMPT, PREFIX_CHANGED, PREFIX_CUT, SEP, display, docDisplay, key, line };

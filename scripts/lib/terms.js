@@ -5,9 +5,13 @@ const SPLIT = /[\s"'`<>()[\]{}|,;*!?=^$&]+/u;
 const STRIP_CHARS = new Set(['.', ':', '-', '_', '/', '\\', '#', '@', '+', '%', '~']);
 const ALNUM_ONLY = /^[\p{L}\p{N}]+$/u;
 const RUNS = /[\p{L}\p{N}]+/gu;
-const VERSIONS = /\d+(?:\.\d+)+/g;
+// The lookbehind starts a match only at the start of a digit run: same matches, linear in a long run of digits.
+const VERSIONS = /(?<!\d)\d+(?:\.\d+)+/g;
 const JOINABLE = /^[\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)+$/u;
 const PARTS = /[-_:\\]/;
+// Path prefixes are kept up to the Windows MAX_PATH length, so a token of many segments gives linear, not quadratic,
+// forms. Index and query both use forms(), so they cut alike.
+const PREFIX_MAX = 260;
 
 // About 19 extensions whose stem is also indexed ("rulings-0.9.0.md" also gives "rulings-0.9.0").
 const EXTENSIONS = [
@@ -50,7 +54,12 @@ function forms(t) {
   const raw = [t];
   if (t.includes('\\')) {
     const parts = t.split('\\');
-    for (let i = 2; i < parts.length; i++) raw.push(parts.slice(0, i).join('\\'));
+    let prefix = parts[0];
+    for (let i = 1; i < parts.length - 1; i++) {
+      prefix += '\\' + parts[i];
+      if (prefix.length > PREFIX_MAX) break;
+      raw.push(prefix);
+    }
     for (const p of parts) raw.push(p);
   }
   for (const p of t.split(PARTS)) raw.push(p);

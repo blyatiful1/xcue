@@ -90,7 +90,7 @@ function setup(t, patch = {}) {
   fs.writeFileSync(spyJs, SPY);
   env.run = (script, input, extra = {}) => {
     const e = { ...process.env, XCUE_HOME: home, HOME: base, USERPROFILE: base, XCUE_TEST_SPY: env.spyFile };
-    for (const k of ['XCUE', 'XCUE_DRY', 'NODE_TEST_CONTEXT']) delete e[k];
+    for (const k of ['XCUE', 'XCUE_DRY', 'NODE_TEST_CONTEXT', 'CLAUDE_CONFIG_DIR']) delete e[k];
     e.NODE_OPTIONS = `--require "${spyJs}"`;
     Object.assign(e, extra);
     const t0 = Date.now();
@@ -184,7 +184,8 @@ test('prompt: one line of at most 3 relative pointers, exact JSON shape', (t) =>
   for (const p of rec.pointers) assert.equal(p.doc, path.join(env.proj, p.path));
   // The state holds what was given.
   const st = env.state();
-  assert.deepEqual(st.pointers, items);
+  // The seen-set holds the location without the cwd (pointer.key): the absolute doc path and the range.
+  assert.deepEqual(st.pointers, items.map((it) => path.join(env.proj, it)));
   assert.equal(st.chars, line.length);
 });
 
@@ -206,7 +207,7 @@ test('prompt: at most 500 characters; an item that does not fit is not given and
   assert.ok(line.length <= 500, String(line.length));
   const first = itemsOf(line);
   assert.equal(first.length, 2);
-  assert.deepEqual(env.state().pointers, first);
+  assert.deepEqual(env.state().pointers, first.map((it) => path.join(env.proj, it)));
   const second = itemsOf(contextOf(env.prompt('pelicanword')));
   assert.equal(second.length, 1);
   assert.ok(!first.includes(second[0]));
@@ -361,9 +362,16 @@ test('prompt: the off arm of an A/B run computes and logs but prints nothing', (
   const rec = env.pointerLog().at(-1);
   assert.equal(rec.arm, 'off');
   assert.equal(rec.pointers.length, 3);
+  // Nothing was printed, so nothing was injected; the would-be line length is kept apart.
+  assert.equal(rec.chars, 0);
+  assert.ok(rec.wouldChars > 0);
   assert.equal(env.state(off).pointers.length, 3);
-  assert.equal(itemsOf(contextOf(env.prompt('zanzibar', { session_id: on }))).length, 3);
-  assert.equal(env.pointerLog().at(-1).arm, 'on');
+  const line = contextOf(env.prompt('zanzibar', { session_id: on }));
+  assert.equal(itemsOf(line).length, 3);
+  const onRec = env.pointerLog().at(-1);
+  assert.equal(onRec.arm, 'on');
+  assert.equal(onRec.chars, line.length);
+  assert.equal(onRec.wouldChars, undefined);
 });
 
 test('prompt: XCUE_DRY prints but writes nothing (the eval dry run)', (t) => {
@@ -481,8 +489,10 @@ test('compact: changed since read is reported once per change; skills over the c
   fs.utimesSync(c, new Date(tRead + 2400), new Date(tRead + 2400));
   fs.writeFileSync(loose, '# not indexed, changed\n');
 
-  const text = skillLines.join('\n') + '\n';
-  const first = text.slice(0, 20000 - 200).split('\n').length;
+  // The kept copy is 'Base directory for this skill: <dir>\n\n' and the file, CRs included, cut at 19,900 characters.
+  const raw = skillLines.join('\r\n') + '\r\n';
+  const header = `Base directory for this skill: ${skillDir}\n\n`;
+  const first = raw.slice(0, 20000 - 100 - header.length - 200).split('\n').length;
   const cut = `.claude/skills/ops/SKILL.md:${first}-800`;
 
   const r1 = env.start('compact', { transcript_path: tr });
@@ -559,6 +569,8 @@ test('compact: the off arm computes and logs but prints nothing', (t) => {
   const rec = env.pointerLog().at(-1);
   assert.equal(rec.arm, 'off');
   assert.deepEqual(rec.pointers.map((p) => p.path), ['notes/A.md']);
+  assert.equal(rec.chars, 0);
+  assert.equal(rec.wouldChars, 'xcue changed since you read them: notes/A.md'.length);
   assert.ok(env.state(off).reported[a] > 0);
 });
 

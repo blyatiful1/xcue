@@ -426,15 +426,19 @@ test('stats: an empty log, then a small one with transcripts', (t) => {
   const r = env.run(['stats']);
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /^xcue stats: last 7 days, 5 calls in 3 sessions$/m);
-  assert.match(r.out, /^ {2}prompt +4 calls, spoke 3 \(75%\)$/m);
+  // The off arm printed nothing: it did not speak and injected nothing, and only its per-arm line shows the pointers
+  // it would have given (records written before wouldChars held that length in chars).
+  assert.match(r.out, /^ {2}prompt +4 calls, spoke 1 \(25%\)$/m);
   assert.match(r.out, /^ {2}notification +1 calls, spoke 0 \(0%\)$/m);
+  assert.match(r.out, /^ {2}ab-off +2$/m);
   assert.match(r.out, /^ {2}no-rare +1$/m);
   assert.match(r.out, /^ {2}kind +1$/m);
-  assert.match(r.out, /^characters per epoch: 3 epochs, p50 70, max 80$/m);
-  assert.match(r.out, /^pointers: 3 given, 1 of 2 with a transcript opened \(50%\); transcripts found for 2 of 3 sessions$/m);
+  assert.match(r.out, /^characters per epoch: 3 epochs, p50 0, max 80$/m);
+  assert.match(r.out, /^pointers: 1 given, 1 of 1 with a transcript opened \(100%\); transcripts found for 1 of 1 sessions$/m);
   assert.match(r.out, /^latency ms: p50 20, p95 40 \(5 calls\)$/m);
   assert.match(r.out, /^ {2}on +3 calls, spoke 1, 80 chars, 1 pointers, 1 of 1 with a transcript opened$/m);
-  assert.match(r.out, /^ {2}off +2 calls, spoke 2, 130 chars, 2 pointers, 0 of 1 with a transcript opened$/m);
+  assert.match(r.out, new RegExp('^ {2}off +2 calls, spoke 0, 0 chars, 2 pointers, 0 of 1 with a transcript opened; '
+    + 'would have spoken 2 times, 130 chars$', 'm'));
 
   const wide = env.run(['stats', '--days', '60']);
   assert.match(wide.out, /6 calls in 4 sessions/);

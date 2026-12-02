@@ -47,11 +47,13 @@ function globMatch(glob, s) {
   return globRegex(glob).test(String(s).toLowerCase());
 }
 
-// Match a glob against a relative path: globs without "/" match the file name, others the whole path.
+// Match a glob against a relative path: globs without a separator match the file name, others the whole path. A
+// backslash is a separator in the glob too: docs\*.md is docs/*.md.
 function matchRel(glob, rel) {
+  const g = String(glob).replace(/\\/g, '/');
   const r = String(rel).replace(/\\/g, '/');
-  if (!String(glob).includes('/')) return globMatch(glob, r.slice(r.lastIndexOf('/') + 1));
-  return globMatch(glob, r);
+  if (!g.includes('/')) return globMatch(g, r.slice(r.lastIndexOf('/') + 1));
+  return globMatch(g, r);
 }
 
 function segs(p) {
@@ -90,10 +92,14 @@ function makeDeny(cfg, opts = {}) {
   const expand = (p) => (p === '~' ? home : p.startsWith('~/') || p.startsWith('~\\') ? path.join(home, p.slice(2)) : p);
   const prefixes = (d.prefixes || []).map((p) => segs(absPath(expand(p))));
   const allow = (d.allow || []).map((p) => segs(absPath(expand(p))));
+  // Session transcripts and memory notes live in <config dir>/projects, and Claude Code's config dir is
+  // CLAUDE_CONFIG_DIR when that is set.
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR;
   const always = [
     cfg && cfg.xcueHome,
     cfg && cfg.indexDir,
     path.join(home, '.claude', 'projects'),
+    claudeDir && path.join(absPath(expand(claudeDir)), 'projects'),
     ...(opts.always || []),
   ].filter(Boolean).map((p) => normPath(absPath(p)));
 

@@ -16,6 +16,11 @@ const path = require('path');
 const { spawnSync, execFileSync } = require('child_process');
 const config = require('./lib/config');
 
+// On Windows a bare command name ("git", "claude") is looked up in the current folder before PATH, so a git.exe in
+// the project folder would run. This variable turns that lookup off for this process and its children; Claude Code
+// sets it for the processes it starts, and the CLI sets it when run by hand.
+if (!('NoDefaultCurrentDirectoryInExePath' in process.env)) process.env.NoDefaultCurrentDirectoryInExePath = '1';
+
 const NOTE = 'Hits are pointers, not facts: open the file at the lines shown before anything rests on them.';
 const MIN_NODE = [22, 13];
 const DAY_MS = 24 * 3600 * 1000;
@@ -208,10 +213,13 @@ function cmdIndex(argv) {
     throw new UsageError('choose one of --changed, --full and --list');
   }
   const limitFiles = opts.limitFiles === undefined ? undefined : intArg('--limit-files', opts.limitFiles, 1);
+  // A --full pass builds a new index from what it reads, so a limit would swap in an index without the other docs.
+  if (opts.full && limitFiles !== undefined) throw new UsageError('--limit-files works with --changed only, not --full');
   const cfg = loadConfig();
   const indexer = require('./lib/indexer');
   if (opts.list) return listIndex(cfg, indexer);
 
+  // A pass that fails as a whole is logged to xcue.log by runPass itself, so a background pass leaves a trace.
   const res = indexer.runPass(cfg, { full: !!opts.full, limitFiles, quiet: !!opts.quiet, log: err });
   if (res.skipped === 'locked') {
     if (!opts.quiet) out('xcue index: another pass is running; nothing done');
@@ -226,12 +234,20 @@ function cmdIndex(argv) {
   ];
   if (res.appended) parts.splice(2, 0, `${int(res.appended)} appended`);
   if (res.pending) parts.push(`${int(res.pending)} pending drained`);
-  if (opts.full) parts.push(res.swapped ? 'new index swapped in' : 'new index kept as xcue.db.new');
+  // A refused rebuild (the walk could not see docs the index holds) leaves no xcue.db.new.
+  if (opts.full) {
+    parts.push(res.swapped ? 'new index swapped in' : res.refused === 'incomplete-walk' ? 'old index kept'
+      : 'new index kept as xcue.db.new');
+  }
   out(`xcue index: ${parts.join(', ')}`);
-  for (const b of res.bounds || []) out(`walk bound hit: source "${b.source}" stopped at the ${b.kind} limit (${b.at})`);
+  for (const b of res.bounds || []) out(`walk bound hit: ${boundText(b)}`);
   if (res.secretHits) out('chunks with a secret pattern were not indexed; xcue doctor counts them, the log names none');
   if (!cfg.sources.length) out('no sources configured: edit ' + config.configPath());
   return errors.length ? 1 : 0;
+}
+
+function boundText(b) {
+  return require('./lib/walk').boundText(b);
 }
 
 function listIndex(cfg, indexer) {
@@ -242,7 +258,7 @@ function listIndex(cfg, indexer) {
   const rules = r.rules || {};
   const n = (type) => int((rules[type] || []).length);
   out(`rule matches: log ${n('log')}, list ${n('list')}, header ${n('header')}`);
-  for (const b of r.bounds || []) out(`walk bound hit: source "${b.source}" stopped at the ${b.kind} limit (${b.at})`);
+  for (const b of r.bounds || []) out(`walk bound hit: ${boundText(b)}`);
   for (const e of r.errors || []) err(`xcue index: ${e}`);
   return (r.errors || []).length ? 1 : 0;
 }
@@ -398,13 +414,13 @@ function sourceProblem(src) {
   if (src.kind === 'file') return fs.existsSync(src.path) ? null : `${src.path} does not exist`;
   if (src.kind === 'git') {
     if (!isDir(src.repo)) return `${src.repo} does not exist`;
+    // The pass's own check (a subfolder, a .git folder, a ref that names no commit), with git.js's cwd and env.
     try {
-      execFileSync('git', ['-C', src.repo, 'rev-parse', '--verify', '--quiet', `${src.ref}^{commit}`], {
-        stdio: 'ignore', timeout: 5000, windowsHide: true,
-      });
+      require('./lib/git').checkSource(src.repo, src.ref);
       return null;
-    } catch {
-      return `${src.repo}: ref "${src.ref}" not found (or not a git repository)`;
+    } catch (e) {
+      const stderr = e && e.stderr ? String(e.stderr).trim().split('\n')[0] : '';
+      return stderr || String((e && e.message) || e).split('\n')[0];
     }
   }
   return null;
@@ -414,6 +430,24 @@ function sourceWhere(src) {
   if (src.kind === 'dir') return src.root;
   if (src.kind === 'file') return src.path;
   return `${src.repo}@${src.ref}`;
+}
+
+// A dir root or file source that is itself a symlink or junction is never followed (section 5.2), so the walk reads
+// nothing there. Returns the warning text, or null.
+function sourceLink(src) {
+  const p = src.kind === 'dir' ? src.root : src.kind === 'file' ? src.path : null;
+  if (!p) return null;
+  let st;
+  try { st = fs.lstatSync(p); } catch { return null; }
+  if (!st.isSymbolicLink()) return null;
+  let target = null;
+  try {
+    target = path.resolve(path.dirname(p), fs.readlinkSync(p));
+  } catch {
+    try { target = fs.realpathSync(p); } catch { target = null; }
+  }
+  return `${p} is a symlink or junction${target ? ` to ${target}` : ''}, which is not followed, so nothing there `
+    + 'is read; configure the target path instead';
 }
 
 function readMeta(store, db, key) {
@@ -461,6 +495,11 @@ function doctorIndex(r, cfg, store) {
     let ps = null;
     try { ps = JSON.parse(readMeta(store, db, 'pass_stats') || 'null'); } catch { ps = null; }
     if (ps) doctorPassStats(r, ps);
+    try {
+      doctorRules(r, cfg, db);
+    } catch (e) {
+      r.line('warn', `record and header rule matches: ${e.message}`);
+    }
     return db;
   } catch (e) {
     r.line('FAIL', `index ${file}: ${e.message}`);
@@ -476,21 +515,62 @@ function doctorPassStats(r, ps) {
   if (!bounds.length) r.line('ok', 'walk bounds: none hit');
   else {
     r.line('warn', `walk bounds hit: ${int(bounds.length)}`);
-    for (const b of bounds) r.sub(`source "${b.source}" stopped at the ${b.kind} limit (${b.at})`);
-  }
-  const rules = ps.rules || {};
-  const cwd = process.cwd();
-  for (const type of ['log', 'list', 'header']) {
-    const list = Array.isArray(rules[type]) ? rules[type] : [];
-    const n = list.length >= 1000 ? `${int(list.length)} or more` : int(list.length);
-    r.line('--', `${type} rule matches: ${n}`);
-    for (const p of list.slice(0, 20)) r.sub(docShowPath(p, cwd));
-    if (list.length > 20) r.sub(`... ${int(list.length - 20)} more`);
+    for (const b of bounds) r.sub(boundText(b));
   }
 }
 
-function docShowPath(p, cwd) {
-  return require('./lib/pointer').docDisplay(p, cwd);
+// The config source a stored doc was walked from, or null.
+function docSource(cfg, d) {
+  const rel = String(d.relpath || '');
+  return (cfg.sources || []).find((s) => {
+    if (d.kind === 'git') return s.kind === 'git' && s.repo === d.repo && (s.ref || 'HEAD') === d.ref;
+    return s.kind === 'dir' && !!rel && samePath(path.join(s.root, ...rel.split('/')), d.path);
+  }) || null;
+}
+
+// Which indexed files each record rule and each headers glob matched (section 5.3). A doc goes to the rule the
+// indexer gives it: a headers glob first, else the first record rule that matches. A record rule that matched no file
+// is a warning, since a mistyped name looks just like that; a headers list often names languages a source lacks, so
+// an unmatched glob is only shown.
+function doctorRules(r, cfg, db) {
+  const records = require('./lib/records');
+  const walk = require('./lib/walk');
+  const { matchRel } = require('./lib/deny');
+  const rules = [];
+  (cfg.records || []).forEach((rule, i) => {
+    if (!rule || (rule.type !== 'log' && rule.type !== 'list') || typeof rule.match !== 'string') return;
+    rules.push({ rule, label: `${rule.type} rule records[${i}] ${JSON.stringify(rule.match)}`, docs: [] });
+  });
+  for (const s of cfg.sources || []) {
+    for (const g of Array.isArray(s.headers) ? s.headers : []) {
+      rules.push({ src: s, glob: g, label: `header rule source "${s.name}" ${JSON.stringify(g)}`, docs: [] });
+    }
+  }
+  if (!rules.length) {
+    r.line('--', 'record and header rules: none configured');
+    return;
+  }
+  for (const d of db.prepare('SELECT kind, source, path, repo, ref, relpath FROM doc ORDER BY path').all()) {
+    const src = docSource(cfg, d);
+    let hit = null;
+    if (src && walk.headerFlag(src, d.relpath) === true) {
+      hit = rules.find((x) => x.src === src && matchRel(x.glob, d.relpath));
+    } else {
+      const rule = records.findRule(cfg, { rel: d.relpath, source: d.source });
+      if (rule) hit = rules.find((x) => x.rule === rule);
+    }
+    if (hit) hit.docs.push(d);
+  }
+  const cwd = process.cwd();
+  for (const x of rules) {
+    if (!x.docs.length) {
+      r.line(x.rule ? 'warn' : '--', `${x.label}: no file matched`);
+      continue;
+    }
+    r.line('--', `${x.label}: ${int(x.docs.length)} files`);
+    for (const d of x.docs.slice(0, 20)) r.sub(docShow(d, cwd));
+    if (x.docs.length > 20) r.sub(`... ${int(x.docs.length - 20)} more`);
+  }
 }
 
 function doctorLogs(r, cfg) {
@@ -509,6 +589,10 @@ function doctorLogs(r, cfg) {
   r.sub(`last: ${lastErr.time} ${lastErr.where} ${lastErr.message.slice(0, 200)}`);
 }
 
+function matchesEmpty(src) {
+  try { return new RegExp(src).test(''); } catch { return false; }
+}
+
 function doctorSecrets(r, cfg) {
   const extra = cfg.secrets.extra || [];
   r.line('ok', `secret patterns: ${int(require('./lib/secrets').PATTERNS.length)} built in, ${int(extra.length)} extra`);
@@ -516,7 +600,10 @@ function doctorSecrets(r, cfg) {
     const res = probePattern(src);
     const label = `secrets.extra[${i}] ${JSON.stringify(src)}`;
     if (res.error) r.line('FAIL', `${label}: invalid pattern (${res.error}); it is ignored`);
-    else if (res.slow) {
+    else if (matchesEmpty(src)) {
+      // The indexer still applies it (it fails closed), so every chunk is dropped as a secret.
+      r.line('FAIL', `${label}: matches the empty string, so it matches every text and every chunk is dropped as a secret`);
+    } else if (res.slow) {
       const took = res.ms === null ? 'more than 2 s' : `${int(res.ms)} ms`;
       r.line('FAIL', `${label}: not linear, 1 MB took ${took} (limit ${LINEAR_MS} ms); avoid nested or unbounded repeats`);
     }
@@ -565,8 +652,10 @@ function doctorHook(r, cfg, db) {
 
 function claudeVersion() {
   try {
+    // From Node's own folder: on Windows a bare name is looked up in the cwd before PATH.
     const v = execFileSync('claude', ['--version'], {
       encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+      cwd: path.dirname(process.execPath),
     });
     const m = /(\d+\.\d+\.\d+)/.exec(v);
     return m ? m[1] : null;
@@ -579,7 +668,7 @@ function doctorSkillCut(r, cfg) {
   const chars = cfg.compact.skillCutChars;
   const installed = claudeVersion();
   const base = `skill cut: compact.skillCutChars ${int(chars)}; the default ${SKILL_CUT_CHARS} matches Claude Code `
-    + `${SKILL_CUT_VERSION} (5000 tokens x 4 chars, minus a ~90-character marker)`;
+    + `${SKILL_CUT_VERSION} (5000 tokens x 4 chars, minus a 100-character marker)`;
   if (!installed) r.line('--', `${base}; installed Claude Code not found`);
   else if (installed === SKILL_CUT_VERSION) r.line('ok', `${base}; installed ${installed}`);
   else r.line('warn', `${base}; installed ${installed}: recheck the cut size`);
@@ -628,10 +717,15 @@ function cmdDoctor(argv) {
   }
   if (!cfg) {
     if (!fs.existsSync(file)) r.line('FAIL', `config ${file}: missing; run xcue init`);
-    return r.fails ? 1 : 0;
+    // The logs need no config, and they may say what went wrong; the summary line always comes last.
+    doctorLogs(r, { xcueHome: config.xcueHome() });
+    r.line('--', 'index, scopes, sources, secret patterns and hook latency: not checked without a config');
+    out(`${int(r.fails)} problems, ${int(r.warns)} warnings`);
+    return 1;
   }
   r.line(cfg.errors.length ? 'FAIL' : 'ok', `config ${file}${cfg.errors.length ? `: ${int(cfg.errors.length)} errors` : ''}`);
   for (const e of cfg.errors) r.sub(e);
+  for (const w of Array.isArray(cfg.warnings) ? cfg.warnings : []) r.line('warn', String(w));
   if (!cfg.scopes.length) r.line('warn', 'scopes: none, so the hook is active nowhere');
   else {
     r.line('ok', `scopes: ${int(cfg.scopes.length)}`);
@@ -639,7 +733,7 @@ function cmdDoctor(argv) {
   }
   if (!cfg.sources.length) r.line('warn', 'sources: none configured');
   for (const src of cfg.sources) {
-    const problem = sourceProblem(src);
+    const problem = sourceLink(src) || sourceProblem(src);
     r.line(problem ? 'warn' : 'ok', `source "${src.name}" (${src.kind}): ${problem || sourceWhere(src)}`);
   }
 
@@ -658,13 +752,17 @@ function cmdDoctor(argv) {
 
 // ---- doctor --names (section 3) ----
 
-const GENERIC_NAMES = new Set(['notes', 'note', 'todo', 'todos', 'log', 'logs', 'draft', 'drafts', 'untitled', 'misc',
-  'temp', 'tmp', 'scratch', 'new', 'index', 'readme']);
-const GENERIC_FOLDERS = new Set([...GENERIC_NAMES, 'doc', 'docs', 'documents', 'files', 'stuff', 'inbox', 'other',
-  'old', 'desktop', 'downloads']);
+// The generic list of section 3; a folder is generic when its name is on the same list or is only a date.
+const GENERIC_NAMES = new Set(['notes', 'todo', 'log', 'draft', 'untitled', 'misc', 'temp', 'scratch', 'new', 'index',
+  'readme']);
 const MONTHS = 'jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec';
+// Numeric dates need a 19xx or 20xx year and a real month and day, so a plain number such as 100200 is no date.
+const YEAR = '(?:19|20)\\d{2}';
+const MONTH = '(?:0[1-9]|1[0-2])';
+const DAY = '(?:0[1-9]|[12]\\d|3[01])';
+const TIME = '(?:[01]\\d|2[0-3])[-:.h]?[0-5]\\d(?:[-:.]?[0-5]\\d)?';
 const DATE_ONLY = new RegExp(
-  '^(?:\\d{4}[-_.]?\\d{2}(?:[-_.]?\\d{2})?(?:[ T_-]?\\d{2}[-:.h]?\\d{2}(?:[-:.]?\\d{2})?)?'
+  `^(?:${YEAR}[-_.]?${MONTH}(?:[-_.]?${DAY})?(?:[ T_-]?${TIME})?`
   + `|\\d{1,2}[ _-]?(?:${MONTHS})[a-z]*(?:[ _-]?\\d{4})?|(?:${MONTHS})[a-z]*[ _-]?\\d{1,2}(?:[ _,-]+\\d{4})?)$`, 'i');
 
 function isDateOnly(s) {
@@ -678,7 +776,7 @@ function weakName(name, folder) {
   // "untitled-2", "notes (3)", "new1": a copy number does not make a name telling.
   const base = stem.toLowerCase().replace(/[\s._-]*\(?\d+\)?$/, '');
   const dir = String(folder || '').toLowerCase();
-  if (GENERIC_NAMES.has(base) && (GENERIC_FOLDERS.has(dir) || isDateOnly(dir))) return 'generic name in a generic folder';
+  if (GENERIC_NAMES.has(base) && (GENERIC_NAMES.has(dir) || isDateOnly(dir))) return 'generic name in a generic folder';
   return null;
 }
 
@@ -730,20 +828,26 @@ function doctorNames() {
 
 // ---- verify (section 5.6) ----
 
+const { decodeText } = require('./lib/chunk');
+
 function readDocText(doc, gitBlobs) {
   if (doc.kind === 'git') {
-    const buf = gitBlobs.get(doc.repo) && gitBlobs.get(doc.repo).get(doc.blob);
-    return buf ? buf.toString('utf8') : null;
+    const blobs = gitBlobs.get(doc.repo);
+    if (blobs instanceof Error) throw new Error(`git source unreadable: ${blobs.message.split('\n')[0]}`);
+    const buf = blobs && blobs.get(doc.blob);
+    return buf ? decodeText(buf) : null;
   }
   try {
-    return fs.readFileSync(doc.path, 'utf8');
+    // Decoded as the indexer decodes it (a UTF-16LE BOM, else UTF-8), so the stored line ranges read the same text.
+    return decodeText(fs.readFileSync(doc.path));
   } catch (e) {
     if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return null;
     throw e;
   }
 }
 
-function fetchBlobs(docs, chunksByDoc, problems) {
+// Blobs per repo; a repo whose read failed maps to an Error, so its docs are reported as not read, never as gone.
+function fetchBlobs(docs, chunksByDoc) {
   const git = require('./lib/git');
   const byRepo = new Map();
   for (const d of docs) {
@@ -756,8 +860,7 @@ function fetchBlobs(docs, chunksByDoc, problems) {
     try {
       result.set(repo, git.catFiles(repo, blobs));
     } catch (e) {
-      problems.push(`cannot read blobs of ${repo}: ${e.message}`);
-      result.set(repo, new Map());
+      result.set(repo, e instanceof Error ? e : new Error(String(e)));
     }
   }
   return result;
@@ -802,7 +905,8 @@ function cmdVerify(argv) {
   }
 
   const patterns = secrets.compile(cfg.secrets.extra);
-  const gitBlobs = fetchBlobs(docs, chunksByDoc, unreadable);
+  const gitBlobs = fetchBlobs(docs, chunksByDoc);
+  let failed = 0;
   for (const d of docs) {
     const chunks = chunksByDoc.get(d.id);
     if (!chunks) continue;
@@ -813,6 +917,8 @@ function cmdVerify(argv) {
     try {
       text = readDocText(d, gitBlobs);
     } catch (e) {
+      // Not read is not checked: verify cannot pass on it (a doc that is simply gone is the exception below).
+      failed++;
       unreadable.push(`${docShow(d, cwd)}: ${e.message}`);
       continue;
     }
@@ -821,24 +927,30 @@ function cmdVerify(argv) {
       continue;
     }
     const lines = splitLines(text);
+    // Private-key blocks: their base64 body matches no pattern line by line, so a range inside one is a finding too,
+    // as the indexer drops such a chunk (indexes built before it did may hold one).
+    const spans = secrets.keySpans(lines);
     const seen = new Set();
     for (const c of chunks) {
       ranges++;
       const seg = lines.slice(c.line_start - 1, c.line_end).join('\n');
-      for (const h of secrets.scanAll(seg, patterns)) {
-        const line = c.line_start + countNewlines(seg, h.index);
-        const key = `${line}\0${h.pattern}`;
-        if (seen.has(key)) continue;
+      const at = pointer.display({ ...d, start: c.line_start, end: c.line_end }, cwd);
+      const report = (line, pattern) => {
+        const key = `${line}\0${pattern}`;
+        if (seen.has(key)) return;
         seen.add(key);
-        const at = pointer.display({ ...d, start: c.line_start, end: c.line_end }, cwd);
-        findings.push(`secret  ${at}  line ${int(line)}  pattern ${h.pattern}`);
-      }
+        findings.push(`secret  ${at}  line ${int(line)}  pattern ${pattern}`);
+      };
+      for (const h of secrets.scanAll(seg, patterns)) report(c.line_start + countNewlines(seg, h.index), h.pattern);
+      const span = spans.find(([s, e]) => c.line_start <= e && c.line_end >= s);
+      if (span) report(Math.max(c.line_start, span[0]), 'private-key');
     }
   }
   for (const f of findings) out(f);
   for (const u of unreadable) out(`not checked  ${u}`);
-  out(`xcue verify: ${int(docs.length)} docs, ${int(ranges)} line ranges checked; ${int(findings.length)} findings`);
-  return findings.length ? 1 : 0;
+  out(`xcue verify: ${int(docs.length)} docs, ${int(ranges)} line ranges checked; ${int(findings.length)} findings`
+    + (failed ? `; ${int(failed)} docs could not be read` : ''));
+  return findings.length || failed ? 1 : 0;
 }
 
 // ---- stats (section 10) ----
@@ -973,21 +1085,25 @@ function cmdStats(argv) {
   const arms = new Map();
   const armOf = (rec) => {
     const a = typeof rec.arm === 'string' && rec.arm ? rec.arm : null;
-    if (a && !arms.has(a)) arms.set(a, { calls: 0, spoke: 0, chars: 0, given: 0, checked: 0, opened: 0 });
+    if (a && !arms.has(a)) {
+      arms.set(a, { calls: 0, spoke: 0, chars: 0, would: 0, wouldChars: 0, given: 0, checked: 0, opened: 0 });
+    }
     return a ? arms.get(a) : null;
   };
   for (const rec of recs) {
     const kind = String(rec.kind || 'unknown');
     const k = kinds.get(kind) || { calls: 0, spoke: 0 };
-    const spoke = pointersOf(rec).length > 0;
+    // The off arm of an A/B run prints nothing: its pointers are what it would have given, and it injects nothing.
+    const would = pointersOf(rec).length > 0;
+    const spoke = would && !isOffArm(rec);
     k.calls++;
     if (spoke) k.spoke++;
     kinds.set(kind, k);
     if (!spoke) {
-      const why = String(rec.silent || 'unknown');
+      const why = String(rec.silent || (would ? 'ab-off' : 'unknown'));
       silence[why] = (silence[why] || 0) + 1;
     }
-    const chars = Number(rec.chars) || 0;
+    const chars = spoke ? Number(rec.chars) || 0 : 0;
     const ek = `${rec.session || rec.session_id || ''}\0${Number.isFinite(rec.epoch) ? rec.epoch : 0}`;
     epochChars.set(ek, (epochChars.get(ek) || 0) + chars);
     const lat = latencyOf(rec);
@@ -997,6 +1113,11 @@ function cmdStats(argv) {
       arm.calls++;
       if (spoke) arm.spoke++;
       arm.chars += chars;
+      if (would) {
+        arm.would++;
+        // Records written before wouldChars existed held the off arm's line length in chars.
+        arm.wouldChars += Number(spoke ? rec.chars : rec.wouldChars ?? rec.chars) || 0;
+      }
     }
   }
   out('by prompt kind:');
@@ -1025,22 +1146,29 @@ function cmdStats(argv) {
   if (arms.size) {
     out('arms:');
     for (const [name, a] of [...arms].sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0))) {
+      const would = a.would !== a.spoke ? `; would have spoken ${int(a.would)} times, ${int(a.wouldChars)} chars` : '';
       out(`  ${name.padEnd(5)} ${int(a.calls)} calls, spoke ${int(a.spoke)}, ${int(a.chars)} chars, `
-        + `${int(a.given)} pointers, ${int(a.opened)} of ${int(a.checked)} with a transcript opened`);
+        + `${int(a.given)} pointers, ${int(a.opened)} of ${int(a.checked)} with a transcript opened${would}`);
     }
   }
   return 0;
 }
 
+function isOffArm(rec) {
+  return rec.arm === 'off';
+}
+
 // A pointer counts as opened when the transcript shows a Read or Grep on that doc, or a Bash command naming it,
-// after the call that gave it and before the next compaction.
+// after the call that gave it and before the next compaction. The totals count pointers given; the per-arm counts
+// also hold the off arm's would-be pointers, so opens without a pointer can be compared.
 function statsOpened(sessions, armOf) {
   const res = { given: 0, checked: 0, opened: 0, found: 0, spokeSessions: 0 };
   let dirs = null;
   for (const [id, recs] of sessions) {
     const spoken = recs.filter((r) => pointersOf(r).length);
     if (!spoken.length) continue;
-    res.spokeSessions++;
+    const printed = spoken.some((r) => !isOffArm(r));
+    if (printed) res.spokeSessions++;
     if (!dirs) {
       const base = projectsDir();
       try {
@@ -1054,21 +1182,22 @@ function statsOpened(sessions, armOf) {
     if (file) {
       try { ev = transcriptEvents(file); } catch { ev = null; }
     }
-    if (ev) res.found++;
+    if (ev && printed) res.found++;
     for (const rec of spoken) {
       const arm = armOf(rec);
+      const total = isOffArm(rec) ? null : res;
       const t = Date.parse(rec.time);
       const end = ev ? ev.boundaries.find((b) => b > t) || Infinity : Infinity;
       for (const p of pointersOf(rec)) {
-        res.given++;
+        if (total) total.given++;
         if (arm) arm.given++;
         if (!ev || !Number.isFinite(t)) continue;
-        res.checked++;
+        if (total) total.checked++;
         if (arm) arm.checked++;
         const target = pointerTarget(p, rec.cwd || ev.cwd);
         if (!target) continue;
         if (ev.uses.some((u) => u.ms >= t && u.ms < end && opens(u, target))) {
-          res.opened++;
+          if (total) total.opened++;
           if (arm) arm.opened++;
         }
       }

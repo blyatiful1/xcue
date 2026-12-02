@@ -49,25 +49,34 @@ function changedDocs(cfg, state) {
   const store = require('./lib/store');
   const db = store.openRead(store.dbPath(cfg));
   if (!db) return [];
-  const byPath = new Map();
+  let rows;
   try {
-    // Drive letter case in Claude's tool input can differ from the walk's.
-    const nocase = process.platform === 'win32' ? ' COLLATE NOCASE' : '';
-    const stmt = db.prepare(`SELECT path FROM doc WHERE kind = 'file' AND path = ?${nocase}`);
-    for (const [p, ms] of touched) {
-      const row = stmt.get(p);
-      if (!row) continue;
-      let st;
-      try { st = fs.statSync(row.path); } catch { continue; }
-      const mtime = Math.round(st.mtimeMs);
-      if (!(mtime > ms + TOUCH_SLACK_MS)) continue;
-      if (state.reported[row.path] === mtime) continue;
-      byPath.set(row.path, { type: 'changed', path: row.path, mtime });
-    }
+    // One read of the doc paths: a lookup per touched path would scan the table on win32, where the case-folded
+    // comparison cannot use the path index.
+    rows = db.prepare("SELECT path FROM doc WHERE kind = 'file'").all();
   } finally {
     db.close();
   }
-  return [...byPath.values()].sort((a, b) => b.mtime - a.mtime);
+  // Drive letter and other letter case in Claude's tool input can differ from the walk's.
+  const fold = process.platform === 'win32' ? (p) => p.toLowerCase() : (p) => p;
+  const docs = new Map();
+  for (const r of rows) if (typeof r.path === 'string') docs.set(fold(r.path), r.path);
+  // A doc touched under several spellings counts its latest touch.
+  const last = new Map();
+  for (const [p, ms] of touched) {
+    const doc = docs.get(fold(p));
+    if (doc !== undefined && !(last.get(doc) >= ms)) last.set(doc, ms);
+  }
+  const out = [];
+  for (const [doc, ms] of last) {
+    let st;
+    try { st = fs.statSync(doc); } catch { continue; }
+    const mtime = Math.round(st.mtimeMs);
+    if (!(mtime > ms + TOUCH_SLACK_MS)) continue;
+    if (state.reported && state.reported[doc] === mtime) continue;
+    out.push({ type: 'changed', path: doc, mtime });
+  }
+  return out.sort((a, b) => b.mtime - a.mtime);
 }
 
 // 1-based number of the line holding character index i.
@@ -77,7 +86,26 @@ function lineAt(text, i) {
   return n;
 }
 
-// Skills whose SKILL.md is longer than the cut: the lines after it, as kept copies end there. Last loaded first.
+// The copy Claude Code keeps after a compaction (checked in 2.1.334) is the text the skill was invoked with:
+// 'Base directory for this skill: <dir>\n\n' and SKILL.md after a leading BOM and the front matter, CRs kept. It
+// is cut when Math.round(length / 4) tokens exceed skillCutChars / 4, to its first skillCutChars - 100 characters
+// and a 100-character marker. Returns the index in the file text where the copy ends, or -1 when it is not cut.
+const FRONT_MATTER = /^---\s*\n([\s\S]*?)---\s*\n?/;
+const CUT_MARKER_CHARS = 100;
+
+function skillCopyEnd(text, skillPath, limit) {
+  const noBom = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const fm = noBom.indexOf('---', 3) < 0 ? null : noBom.match(FRONT_MATTER);
+  // Claude Code drops a leading BOM whether or not front matter follows.
+  const body = fm ? noBom.slice(fm[0].length) : noBom;
+  const header = `Base directory for this skill: ${path.dirname(skillPath)}\n\n`;
+  if (!(Math.round((header.length + body.length) / 4) > limit / 4)) return -1;
+  const kept = Math.max(0, Math.floor(limit) - CUT_MARKER_CHARS - header.length);
+  return text.length - body.length + Math.min(kept, body.length);
+}
+
+// Skills whose kept copy is cut: the lines after the cut, starting CUT_OVERLAP characters before it. Last loaded
+// first.
 function skillCuts(cfg, state, skip) {
   const limit = cfg.compact.skillCutChars;
   const out = [];
@@ -85,11 +113,11 @@ function skillCuts(cfg, state, skip) {
     if (!s || typeof s.path !== 'string' || skip.has(s.path) || out.some((o) => o.path === s.path)) continue;
     let text;
     try { text = fs.readFileSync(s.path, 'utf8'); } catch { continue; }
-    text = text.replace(/^﻿/, '').replace(/\r/g, '');
-    if (text.length <= limit) continue;
+    const end = skillCopyEnd(text, s.path, limit);
+    if (end < 0) continue;
     let last = text.split('\n').length;
     if (text.endsWith('\n')) last--;
-    const first = Math.min(lineAt(text, Math.max(0, limit - CUT_OVERLAP)), last);
+    const first = Math.min(lineAt(text, Math.max(0, end - CUT_OVERLAP)), last);
     out.push({ type: 'cut', path: s.path, first, last, ms: s.ms });
   }
   return out.sort((a, b) => b.ms - a.ms);
@@ -115,6 +143,8 @@ function compact(cfg, input, cwd, hookio, log) {
     }
   }
   seen.newEpoch(state);
+  // Saved now as well, so the new epoch holds even when the hook is stopped at its timeout during the lookups below.
+  seen.save(cfg.indexDir, state);
 
   let items = [];
   try {
@@ -143,7 +173,9 @@ function compact(cfg, input, cwd, hookio, log) {
         path: shown[i], doc: it.path, ...(it.type === 'cut' ? { lines: `${String(it.first)}-${String(it.last)}` } : {}),
         rank: i + 1, type: it.type,
       })),
-      chars: line ? line.length : 0, ms: 0, arm, event: 'compact', cwd,
+      // The off arm of an A/B run prints nothing, so it injects 0 characters (wouldChars: what the line would be).
+      chars: line && arm === 'on' ? line.length : 0, ...(line && arm !== 'on' ? { wouldChars: line.length } : {}),
+      ms: 0, arm, event: 'compact', cwd,
     },
   };
 }
@@ -188,4 +220,7 @@ function fail(err) {
   } catch { /* a hook never fails a session */ }
 }
 
-main().catch(fail);
+// Run as a hook; required (by tests) it only exports its parts.
+if (require.main === module) main().catch(fail);
+
+module.exports = { changedDocs, skillCuts, compact };

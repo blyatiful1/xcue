@@ -102,16 +102,30 @@ function walkDir(src, limits, deny, stats, out, seen) {
     let dirents;
     try {
       dirents = fs.readdirSync(dir.abs, { withFileTypes: true });
-    } catch {
+    } catch (e) {
+      // A folder that cannot be read (EACCES, EPERM, EBUSY, EIO on a share) leaves the walk incomplete: it is recorded
+      // like a bound, so it is logged, shows in doctor, and the pass keeps the source's docs. One that is gone is not.
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') {
+        stats.bounds.push({ source: src.name, kind: 'unreadable', at: dir.rel || '.', code: e.code || 'error' });
+      }
       continue;
     }
     dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const subdirs = [];
     for (const d of dirents) {
-      if (d.isSymbolicLink()) continue;
       const abs = path.join(dir.abs, d.name);
       const rel = dir.rel ? dir.rel + '/' + d.name : d.name;
-      if (d.isDirectory()) {
+      let isDir = d.isDirectory();
+      let isFile = d.isFile();
+      if (d.isSymbolicLink()) {
+        // On Windows readdir calls every reparse point a link, OneDrive placeholders and deduplicated files included;
+        // lstat calls only symlinks and junctions links, and the rest ordinary files and folders, as resolveFile does.
+        const st = lstatQuiet(abs);
+        if (!st || st.isSymbolicLink()) continue;
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+      }
+      if (isDir) {
         if (!enterable(src, d.name, dir.depth)) continue;
         const rule = deny.check(abs, rel, true);
         if (rule) { countDenied(stats, rule); continue; }
@@ -123,7 +137,7 @@ function walkDir(src, limits, deny, stats, out, seen) {
         subdirs.push({ abs, rel, depth: dir.depth + 1 });
         continue;
       }
-      if (!d.isFile()) continue;
+      if (!isFile) continue;
       // The bound counts every file the walk meets, not only the ones it takes: it limits the walk's cost.
       if (++filesSeen > limits.maxFilesPerSource) {
         stats.bounds.push({ source: src.name, kind: 'files', at: rel });
@@ -203,7 +217,23 @@ function resolveInDir(src, file, limits, deny) {
   if (deny.check(file, rel, false)) return null;
   st = lstatQuiet(file);
   if (!st || !st.isFile()) return null;
-  return dirEntryOf(src, file, rel, isHeader, st);
+  // The walk's spelling, the configured root and the names on disk, so the doc is found under the path the walk
+  // stored: on Windows a caller may write C:\Users\... for a root configured as c:/users/... .
+  const names = process.platform === 'win32' ? diskNames(file, parts) : parts;
+  return dirEntryOf(src, path.join(src.root, ...names), names.join('/'), isHeader, st);
+}
+
+// The on-disk names of the last parts of a path whose folders below the root are no links: the tail of its real path.
+// The caller's names when that cannot be told (an 8.3 short name, an error).
+function diskNames(file, parts) {
+  try {
+    const names = fs.realpathSync.native(file).split(/[\\/]+/).slice(-parts.length);
+    const same = names.length === parts.length && names.every((n, i) => n.toLowerCase() === parts[i].toLowerCase());
+    if (same) return names;
+  } catch {
+    // keep the caller's names
+  }
+  return parts;
 }
 
 // The entry for one absolute path (post-edit, the pending drain, query-time refresh), or null when it belongs to no
@@ -228,4 +258,10 @@ function resolveFile(cfg, abs, deny) {
   return null;
 }
 
-module.exports = { walkSources, resolveFile, effectiveSource, headerFlag };
+// One line for a stats.bounds entry, as the log, index and doctor show it.
+function boundText(b) {
+  if (b && b.kind === 'unreadable') return `source "${b.source}" could not read ${b.at} (${b.code || 'error'})`;
+  return `source "${b.source}" stopped at the ${b.kind} limit (${b.at})`;
+}
+
+module.exports = { walkSources, resolveFile, effectiveSource, headerFlag, boundText };

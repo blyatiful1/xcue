@@ -68,11 +68,13 @@ function sinceStart(t0) {
 
 // ---- the hook's choice for one search result (sections 2.1, 6.4, 6.5) ----
 
-// state: {pointers: Set, chars}. Returns {silent} or {line, items, hits}; the state is not changed.
+// state: {pointers: Set of pointer.key, chars}. Returns {silent} or {line, items, keys, hits}; the state is not
+// changed. The seen-set is keyed without the cwd, as in hook-prompt.js.
 function speak(cfg, res, state, cwd) {
   if (res.silent) return { silent: res.silent };
   const hook = hookCfg(cfg);
-  let cands = res.hits.map((h) => ({ h, item: pointer.display(h, cwd) })).filter((c) => !state.pointers.has(c.item));
+  let cands = res.hits.map((h) => ({ h, item: pointer.display(h, cwd), key: pointer.key(h) }))
+    .filter((c) => !state.pointers.has(c.key));
   if (!cands.length) return { silent: 'seen' };
   if (state.chars >= hook.epochCapChars) {
     cands = cands.filter((c) => c.h.exactId);
@@ -83,7 +85,7 @@ function speak(cfg, res, state, cwd) {
   if (!line) return { silent: 'too-long' };
   const body = pointer.SEP + line.slice(pointer.PREFIX_PROMPT.length) + pointer.SEP;
   const kept = cands.filter((c) => body.includes(pointer.SEP + c.item + pointer.SEP));
-  return { line, items: kept.map((c) => c.item), hits: kept.map((c) => c.h) };
+  return { line, items: kept.map((c) => c.item), keys: kept.map((c) => c.key), hits: kept.map((c) => c.h) };
 }
 
 // ---- answers ----
@@ -154,8 +156,17 @@ function loadQuestions(file) {
   return { questions, warnings };
 }
 
+// Paths on Windows compare without letter case and separator kind, so a question set named as c:\notes\q.md is the
+// doc the walk stored as C:\Notes\Q.md.
+function samePath(a, b) {
+  if (process.platform !== 'win32') return a === b;
+  const n = (p) => String(p).replace(/\//g, '\\').toLowerCase();
+  return n(a) === n(b);
+}
+
 function isExcluded(hit, exclude) {
-  return !!exclude && (hit.path === exclude || (hit.kind === 'git' && hit.repo && path.join(hit.repo, hit.relpath) === exclude));
+  return !!exclude && (samePath(hit.path, exclude)
+    || (hit.kind === 'git' && !!hit.repo && samePath(path.join(hit.repo, hit.relpath), exclude)));
 }
 
 // Recall and MRR at k (find, exact mode where asked) and the hook policy, per question.
@@ -207,9 +218,12 @@ function evaluate(cfg, db, questions, opts = {}) {
 }
 
 function docIdsFor(db, abs) {
-  const ids = db.prepare('SELECT id FROM doc WHERE path = ?').all(abs).map((r) => r.id);
+  // On win32 the case-folded comparison cannot use the path index, so the file docs are scanned.
+  const ids = process.platform === 'win32'
+    ? db.prepare("SELECT id, path FROM doc WHERE kind = 'file'").all().filter((r) => samePath(r.path, abs)).map((r) => r.id)
+    : db.prepare('SELECT id FROM doc WHERE path = ?').all(abs).map((r) => r.id);
   for (const r of db.prepare("SELECT id, repo, relpath FROM doc WHERE kind = 'git'").all()) {
-    if (r.repo && r.relpath && path.join(r.repo, r.relpath) === abs) ids.push(r.id);
+    if (r.repo && r.relpath && samePath(path.join(r.repo, r.relpath), abs)) ids.push(r.id);
   }
   return ids;
 }
@@ -333,7 +347,9 @@ function maybeRecord(buf) {
   return MARKS.some((m) => buf.includes(m));
 }
 
-const NOT_TYPED = /^\s*(?:<local-command-(?:stdout|stderr|caveat)>|\[Request interrupted by user)/;
+// Rows the user did not submit as a prompt: local command output, interrupts, and `!` bash-mode input and output,
+// which Claude Code runs without the UserPromptSubmit hook.
+const NOT_TYPED = /^\s*(?:<local-command-(?:stdout|stderr|caveat)>|<bash-(?:input|stdout|stderr|exit-code)>|\[Request interrupted by user)/;
 
 // A typed prompt as the hook sees it; a slash command recorded as <command-name> becomes "/name args".
 function typedText(text) {
@@ -354,6 +370,20 @@ function userText(message) {
   return texts.length ? texts.join('\n') : null;
 }
 
+// A prompt typed while a turn runs, or a task notification, delivered mid-turn: Claude Code writes it as a
+// queued_command attachment instead of a user row. Meta rows and copies carried over a compaction are not prompts.
+const QUEUED_MODES = new Set(['prompt', 'task-notification']);
+
+function queuedRecord(obj, session, agent) {
+  const a = obj.attachment;
+  if (!a || a.type !== 'queued_command' || a.isMeta || a.carriedByCompaction) return null;
+  if (a.commandMode !== undefined && !QUEUED_MODES.has(a.commandMode)) return null;
+  const raw = typeof a.prompt === 'string' ? a.prompt : userText({ content: a.prompt });
+  const text = raw === null ? null : typedText(raw);
+  if (text === null) return null;
+  return { prompt: text, session, agent, cwd: typeof obj.cwd === 'string' ? obj.cwd : null, epoch: null };
+}
+
 // One parsed line: {boundary, session} | {prompt, session, agent, cwd, epoch?} | null.
 function recordOf(obj, fallbackSession) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
@@ -367,6 +397,7 @@ function recordOf(obj, fallbackSession) {
   const session = obj.sessionId ? String(obj.sessionId) : fallbackSession;
   const agent = obj.agentId ? String(obj.agentId) : obj.isSidechain ? 'sidechain' : null;
   if (obj.type === 'system' && obj.subtype === 'compact_boundary') return { boundary: true, session, agent };
+  if (obj.type === 'attachment') return queuedRecord(obj, session, agent);
   if (obj.type !== 'user' || obj.isMeta || obj.isCompactSummary) return null;
   const raw = userText(obj.message);
   const text = raw === null ? null : typedText(raw);
@@ -516,9 +547,14 @@ function runPrompts(cfg, file, opts = {}) {
       const k = byKind[kind] || (byKind[kind] = { prompts: 0, spoke: 0, pointers: 0, chars: 0 });
       k.prompts++;
       if (kind !== 'prompt') continue;
+      // The hook stops at once outside every scope; a prompt with no known cwd counts as in scope.
       if (!p.cwd) scope.unknown++;
       else if (config.inScope(cfg, p.cwd)) scope.in++;
-      else scope.out++;
+      else {
+        scope.out++;
+        silent['out-of-scope'] = (silent['out-of-scope'] || 0) + 1;
+        continue;
+      }
       let ep = epochs.get(p.key);
       if (!ep) epochs.set(p.key, (ep = { pointers: new Set(), chars: 0 }));
       searched.push(p);
@@ -534,7 +570,7 @@ function runPrompts(cfg, file, opts = {}) {
       k.pointers += said.items.length;
       k.chars += said.line.length;
       ep.chars += said.line.length;
-      for (const it of said.items) ep.pointers.add(it);
+      for (const key of said.keys) ep.pointers.add(key);
     }
   } finally {
     db.close();

@@ -35,47 +35,65 @@ Conventions for all code:
 | `<indexDir>/xcue.db.new` | indexer `--full` | build target, renamed over `xcue.db` when done; complete only with meta `built_at` |
 | `<indexDir>/index.lock` | indexer | JSON `{"pid": n, "started": "<ISO>"}`; stale after 2 h, when the pid is gone, or unreadable for 60 s |
 | `<indexDir>/index.last` | indexer | ISO time the last pass ended (read by the SessionStart hook without SQLite) |
-| `<indexDir>/pending` | post-edit hook, query refresh | absolute paths, one per line, to reindex when the DB was busy or a `--full` build ran |
+| `<indexDir>/pending` | post-edit hook, query refresh | absolute paths, one per line, to reindex when the DB was busy or a `--full` build ran; drained by the next pass (a changed pass first, a `--full` after its swap or refusal) |
 | `<indexDir>/pending.drain` | indexer | the pending paths a drain is working on; taken over by the next drain after a crash |
 | `<indexDir>/sessions/<id>.json` | seen.js | seen-set and epoch state; ids sanitised to `[A-Za-z0-9_-]`, cut at 128 |
 
-`xcue.log` `where` values: `index` (pass errors), `index-bound` (a walk bound hit, §5.2; not a pass error),
+`xcue.log` `where` values: `index` (pass errors, and a pass that fails as a whole), `index-bound` (a walk bound hit
+or a folder the walk could not read, §5.2; not a pass error),
 `fts-error` (counted by doctor), `query-refresh`, `hook-prompt`, `hook-session-start`, `hook-post-edit`. Messages are
 one line, at most 2,000 characters, with the error name and its first stack frame. A hook with no config file writes
 nothing at all.
 
 `meta` keys: `schema` (`"1"`), `df_at` (ISO), `n_chunks` (at the last df refresh), `chunks_changed` (since the last
 df refresh), `last_pass` (ISO), `built_at` (ISO, `--full` only, written last), `pass_stats` (JSON: `{denied: {rule:
-n}, bounds: [{source, kind, at}], rules: {log: [paths], list: [paths], header: [paths]}, files: {source: n}}`; each
-rules list holds at most 1,000 paths; `denied` rules are those of deny.js plus `always` and `symlink`).
+n}, bounds: [{source, kind, at, code?}], rules: {log: [paths], list: [paths], header: [paths]}, files: {source:
+n}}`; bound kinds are `files`, `depth` and `unreadable` (with the error `code`); each rules list holds at most 1,000
+paths; `denied` rules are those of deny.js plus `always` and `symlink`).
 
 ## Library modules: config to records
 
 - **config.js**: `load({file, home}) → cfg | null` (null when no config file; throws on invalid JSON).
   `normalize(raw, home)`, `xcueHome()`, `configPath()`, `homeDir()`, `expandHome(p)`, `resolvePath(p)` (a drive-letter
-  or `\\server` path resolves with `path.win32` on every platform), `isUnder(child, parent)` (case-insensitive on
-  win32), `inScope(cfg, cwd)`, `writeTemplate(force) → {file, written}`, `DEFAULTS`, `TEMPLATE`. A loaded cfg has:
-  `xcueHome`, `indexDir` (absolute), `scopes` (absolute), `sources`, `include`, `chunk {chars, overlap, minChars}`,
-  `deny` (`allow` resolved, `prefixes` `~`-expanded), `secrets.extra`, `mask`, `records`, `dates.fromBody`,
-  `limits {maxFilesPerSource, maxDepth}`, `hook {...}`, `compact {...}`, `errors: []`. Normalised sources:
+  or `\\server` path resolves with `path.win32` on every platform), `isUnder(child, parent)` (case-insensitive on win32;
+  only a `..` segment leads out, so `..plan.md` is inside), `inScope(cfg, cwd)`,
+  `writeTemplate(force) → {file, written}`, `DEFAULTS`, `TEMPLATE`. A loaded cfg has: `xcueHome`, `indexDir` (absolute),
+  `scopes` (absolute), `sources`, `include`, `chunk {chars, overlap, minChars}`, `deny` (`allow` resolved, `prefixes`
+  `~`-expanded), `secrets.extra`, `mask`, `records`, `dates.fromBody`, `limits {maxFilesPerSource, maxDepth}`,
+  `hook {...}`, `compact {...}`, `errors: []` and `warnings: []` (strings; doctor prints errors as FAIL, warnings as
+  warn). Every configured path (`indexDir`, `scopes`, `root`, `path`, `repo`, `deny.allow`, `deny.prefixes`) must be a
+  string that is absolute after `~` expansion (a drive-letter or UNC path counts on every platform); otherwise it is an
+  error and never resolved against the cwd: `indexDir` falls back to the default, a source or list entry is dropped.
+  Also errors, each falling back to the default: a top-level config that is not an object, a section of the wrong type,
+  the booleans `deny.useDefaults`, `mask.email`, `mask.phone`, `hook.typo`, `hook.ab`, `compact.changedSinceRead`,
+  `compact.skillCut`, the whole numbers `limits.maxFilesPerSource` (≥ 1), `limits.maxDepth` and `compact.maxPaths`
+  (≥ 0), `compact.skillCutChars` (≥ 0) and `hook.notifications` (`"off"` or `"on"`). Warnings: a dir source with
+  `includeDirs` but not `recursive: true`, and `includeDirs` on a git source. Normalised sources:
   - dir: `{name, kind: 'dir', root, recursive (default false), include, includeDirs, headers, sourceByName}`
   - file: `{name, kind: 'file', path}`
   - git: `{name, kind: 'git', repo, ref (default 'HEAD'), include, headers}` (a `sourceByName` is passed through)
-- **deny.js**: `DEFAULT_DENY`, `normPath(p)`, `globRegex(glob)`, `globMatch(glob, s)` (case-insensitive; `*`/`?`
-  within a segment, `**` across), `matchRel(glob, rel)` (a glob without `/` matches the file name, else the whole
-  relative path), `makeDeny(cfg, {always: [absPaths]}) → {check(abs, rel, isDir) → null | 'always' | 'nameAny' |
-  'dirNames' | 'fileNames' | 'prefixes', nameAny, dirNames, fileNames}`. `rel` is the path below the source root with
-  `/` separators (`''` for the root). Name and folder rules test only segments of `rel`; prefix rules and the
-  always-denied paths (XCUE_HOME, indexDir, `~/.claude/projects`, `opts.always`) test the absolute path. Windows
+- **deny.js**: `DEFAULT_DENY`, `normPath(p)`, `globRegex(glob)`, `globMatch(glob, s)` (case-insensitive; `*`/`?` within
+  a segment, `**` across), `matchRel(glob, rel)` (a glob without `/` matches the file name, else the whole relative
+  path), `makeDeny(cfg, {always: [absPaths]}) → {check(abs, rel, isDir) → null | 'always' | 'nameAny' | 'dirNames' |
+  'fileNames' | 'prefixes', nameAny, dirNames, fileNames}`. `rel` is the path below the source root with `/` separators
+  (`''` for the root). A backslash in a glob is a separator too (`docs\*.md` is `docs/*.md`). Name and folder rules test
+  only segments of `rel`; prefix rules and the always-denied paths (XCUE_HOME, indexDir, `~/.claude/projects`,
+  `$CLAUDE_CONFIG_DIR/projects` when that variable is set in the process, `opts.always`) test the absolute path. Windows
   paths resolve with `path.win32` on every platform. `allow` beats `prefixes` only; a folder on the way to an allowed
   path is not denied by `prefixes` (so the walk can reach it), but its own files are.
-- **secrets.js**: `PATTERNS` (`[name, RegExp]`), `compile(extra) → patterns` (a bad user pattern is skipped),
-  `scan(text, patterns) → {pattern, index} | null`, `scanAll(text, patterns) → [{pattern, index}]`. Never returns
-  the matched value.
+- **secrets.js**: `PATTERNS` (`[name, RegExp]`; `client-secret` uses the §5.6 unbounded separator run, linear because
+  prefix, separators and value share no character), `compile(extra) → patterns` (a bad user pattern is skipped; an
+  empty-matching one is kept and drops every chunk, which doctor fails),
+  `scan(text, patterns) → {pattern, index} | null`, `scanAll(text, patterns) → [{pattern, index}]`,
+  `keySpans(lines) → [[start, end]]` (1-based inclusive line spans of private-key blocks: BEGIN line to END line;
+  without an END line, up to the last key-body line: blank, a `Proc-Type`/`DEK-Info`/`Comment` header, or base64). Never
+  returns the matched value.
 - **mask.js**: `makeMasker(cfg) → (text) => text` (e-mail → `[email]`, phone → `[phone]` if `mask.phone`),
   `maskEmails(text)` (a linear hand-written scan equal to the §5.6 regex), `maskPhones(text)`, `emailSpans(text)`.
 - **terms.js**: `terms(text) → string` (forms joined by spaces), `termList(text)`, `pieces(text)`, `forms(piece)`,
-  `clean(piece)`, `EXTENSIONS`.
+  `clean(piece)`, `EXTENSIONS`. Path prefixes (§5.5) are kept only up to 260 characters (Windows MAX_PATH), so a token
+  of many segments gives linear output; index and query cut alike. Version numbers start only at the start of a digit
+  run (same matches, linear time).
 - **query-tokens.js**: `STOP`, `promptForms(text, maxChars) → string[]` (unique, one FTS token each, stop words
   dropped), `ftsPieces(form)` (also replaces U+19B0–19C0, U+19C8–19C9 and U+1CF2–1CF3, which unicode61 treats as
   separators; drops one-code-point pieces), `quote(t)`, `orQuery(list)`, `exactQuery(text, maxChars) → {query,
@@ -85,11 +103,17 @@ rules list holds at most 1,000 paths; `denied` rules are those of deny.js plus `
   {withYear})`, `latestIso(text)`, `nameDate(relpath)`, `chunkDate({text, trail, inHeadings, relpath, fromBody,
   headDate, toolMs, toolSrc, mtimeMs}) → {date, src}`. A year-less date must exist in a leap year (`29 Feb` yes,
   `30 Feb` no); an impossible time (`25:00`) keeps the day without a time.
-- **chunk.js**: `splitLines(text)`, `parseBlocks(lines, {base, trail, frontMatter})`, `splitText(text, chars)`,
-  `splitBlock(block, chars)`, `pack(blocks, {chars, overlap, minChars})`,
-  `chunkMarkdown(textOrLines, opts, extra) → {chunks: [{start, end, text, trail: [titles], inHeadings: [titles]}],
-  front}`, `parseFrontMatter(lines)`, `isSuperseded(front)`, `headingTitle(raw)`, `isTableSeparator(line)`, `FENCE`,
-  `HEADING`, `fenceEnd`.
+- **chunk.js**: `decodeText(buf)` (UTF-16LE when the bytes start with FF FE, else UTF-8; a leading BOM dropped; as
+  Claude Code's Read decodes a file, so line numbers match), `splitLines(text)`,
+  `parseBlocks(lines, {base, trail, frontMatter})`, `splitText(text, chars)`, `splitBlock(block, chars)`,
+  `pack(blocks, {chars, overlap, minChars})`, `chunkMarkdown(textOrLines, opts, extra) → {chunks: [{start, end, text,
+  trail: [titles], inHeadings: [titles]}], front}` (all-blank pieces of a long fenced block are dropped),
+  `parseFrontMatter(lines)` (basic YAML: a quoted value is read inside its quotes, an unquoted `#` comment after a space
+  is dropped, `null`/`~`/`[]`/`{}` read as empty, a key with no value takes the first item of a block list under it),
+  `isSuperseded(front)`, `headingTitle(raw)` (trims spaces, tabs and a closing run of `#`; cuts at `TITLE_MAX` = 200
+  characters, never inside a surrogate pair), `isTableSeparator(line)` (GFM: every cell `:?-+:?`, one hyphen is enough),
+  `FENCE` (a backtick fence's info string may not hold a backtick, CommonMark), `HEADING` (group 2 keeps the raw title;
+  pass it through `headingTitle`), `fenceEnd`, `TITLE_MAX`. Every pattern runs in time linear in the line.
 
 ## records.js — record formats, script headers, the chunk dispatcher (§5.3, §5.4)
 
@@ -126,6 +150,9 @@ rules list holds at most 1,000 paths; `denied` rules are those of deny.js plus `
   - `superseded` from front matter (`chunk.isSuperseded`).
 - Also exported: `DEFAULT_ENTRY`, `listUnits(lines)`, `listStamp(lines, rule, mtimeMs)`, `ruleRegex(src)` (null
   when it does not compile).
+- Fences are recognised as `chunk.FENCE` at any indentation (no backtick in a backtick fence's info string); a split
+  piece of a long unit that holds only blank lines is dropped; a `## ` title loses a closing run of `#` as in
+  `headingTitle`.
 
 ## store.js — SQLite (§5.7)
 
@@ -166,66 +193,101 @@ rules list holds at most 1,000 paths; `denied` rules are those of deny.js plus `
   isHeader, size, mtimeMs}`. `source` is the effective name after `sourceByName` (`{glob: name}`), `sourceName` the
   configured name; `rel` uses `/`; for a file source `rel` is the base name and `root` its folder. `isHeader` is true
   when the file matches the source's `headers` globs and not its `include` globs.
-- Folders are checked before they are entered, files (include/headers first, then deny) before they are opened; a
-  denied folder counts once. Symlinks and junctions are never followed (`Dirent.isSymbolicLink()`, `lstat`); a
-  configured root or file path that is itself a link is not followed either and counts as denied `symlink`.
-  `recursive` decides whether any subfolder is entered; `includeDirs` then limits which subfolders at the root are.
+- Folders are checked before they are entered, files (include/headers first, then deny) before they are opened; a denied
+  folder counts once. Symlinks and junctions are never followed: a dirent that reports a link is `lstat`-ed and skipped
+  only when `lstat` also says symlink (or junction); otherwise it is walked as the file or folder `lstat` says (on
+  Windows readdir calls every reparse point a link, OneDrive placeholders included). A configured root or file path that
+  is itself a link is not followed either and counts as denied `symlink` (doctor names it and its target). `recursive`
+  decides whether any subfolder is entered; `includeDirs` then limits which subfolders at the root are (without
+  `recursive: true` it has no effect, and config warns).
 - Bounds: `limits.maxFilesPerSource` counts every regular file the walk meets and stops that source at the first file
-  over it (`{source, kind: 'files', at: rel}`); `limits.maxDepth` skips deeper folders and is recorded once per
-  source (`{source, kind: 'depth', at: rel}`); the rest of the source is still walked. A dir root that does not exist
-  gives no entries.
-- `stats` (mutated, added to): `{denied: {rule: n}, bounds: [{source, kind, at}], files: {source: n}}`.
+  over it (`{source, kind: 'files', at: rel}`); `limits.maxDepth` skips deeper folders and is recorded once per source
+  (`{source, kind: 'depth', at: rel}`); the rest of the source is still walked. A folder (or the root) whose readdir
+  fails with anything but ENOENT/ENOTDIR adds `{source, kind: 'unreadable', at: rel or '.', code}`; the walk goes on. A
+  dir root that does not exist gives no entries. Any bounds entry makes the pass keep the source's unseen docs (see
+  indexer.js).
+- `stats` (mutated, added to): `{denied: {rule: n}, bounds: [{source, kind, at, code?}], files: {source: n}}`.
 - `resolveFile(cfg, abs, deny) → entry | null` — the walk's decision for one absolute path without walking (same
-  recursion, includeDirs, depth, include/headers and deny on the root, every folder and the file, no link on the
-  way); null for a path in no dir or file source, a denied path, a missing file or anything not a regular file. Used
-  by post-edit, the pending drain and the query-time refresh.
-- Also exported: `effectiveSource(src, rel)`, `headerFlag(src, rel) → false | true | null` (null: not in the source).
+  recursion, includeDirs, depth, include/headers and deny on the root, every folder and the file, no link on the way);
+  null for a path in no dir or file source, a denied path, a missing file or anything not a regular file. Used by
+  post-edit, the pending drain and the query-time refresh. The entry has the walk's spelling: `abs` is
+  `path.join(src.root, ...names)`, so the root part is the configured one; on win32 the names are the tail of
+  `fs.realpathSync.native(file)` (the on-disk case; safe as no folder below the root is a link), else the caller's names
+  (an 8.3 short name, an error).
+- Also exported: `effectiveSource(src, rel)`, `headerFlag(src, rel) → false | true | null` (null: not in the source),
+  `boundText(b)` (the one line the log, `index` and doctor show for a bounds entry:
+  `source "x" stopped at the files limit (rel)`, or `source "x" could not read rel (EIO)`).
 
 ## git.js — git sources (§5.8)
 
-Every git call drops the variables that point git elsewhere (`GIT_DIR`, `GIT_WORK_TREE`, ...) and sets
-`GIT_OPTIONAL_LOCKS=0`; a ref starting with `-` is refused.
+Every git call drops the variables that point git elsewhere (`GIT_DIR`, `GIT_WORK_TREE`, ...), sets
+`GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1` (Git 2.44+: a partial clone reports missing blobs instead of fetching
+them), `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never`, and runs with `cwd` = Node's own folder
+(`path.dirname(process.execPath)`): on Windows a bare `git` is looked up in the child's cwd before PATH. A ref
+starting with `-` is refused. `find`'s git read (query.js) uses the same env and cwd.
 
-- `lsTree(repo, ref) → [{blob, size, path, mode}]` (blobs only, `ls-tree -r -l -z --full-tree`, so paths are
-  relative to the repository root; `repo` should be the root).
+- `checkSource(repo, ref)` — one `git rev-parse --show-prefix --is-inside-git-dir --is-bare-repository --verify --quiet
+  <ref>^{commit}`; throws for a repo path that is a subfolder of its repository (the message suggests include globs such
+  as `"docs/**/*.md"`), a non-bare `.git` folder, or a ref that names no commit (such as `HEAD:docs`). `gitEntries`
+  calls it first; doctor uses it for its git source line.
+- `lsTree(repo, ref) → [{blob, size: null, path, mode}]` (blobs only, `ls-tree -r -z --full-tree` without `-l`, so
+  listing a partial clone fetches nothing; paths are relative to the repository root).
 - `catFiles(repo, blobs) → Map<blob, Buffer>` — one `git cat-file --batch` process per 500 blobs; missing ids are
   left out.
 - `commitTimes(repo, ref) → Map<relpath, ms>` — one `git log --format=%x01%ct --name-only --no-renames --root -z
   <ref>` pass; the latest commit time per path.
 - `gitEntries(src, deny, stats) → entries[]`: `{source, sourceName, kind: 'git', repo, ref, rel, abs:
-  '<repo>@<ref>:<rel>', blob, size, isHeader}`, links (mode 120000) skipped, filtered by include/headers globs and
+  '<repo>@<ref>:<rel>', blob, size: null, isHeader}`, links (mode 120000) skipped, filtered by include/headers globs and
   `deny.check(path.join(repo, rel), rel, false)` (a denied folder counts once). `source` follows `sourceByName` when
-  set. Throws when the repository or ref is missing. The checkout is never changed.
+  set. Throws when the repository or ref is missing and when `checkSource` refuses. No walk bound applies to a git
+  source (one `ls-tree` lists it; no links, cycles or recursive search). The checkout is never changed.
 
 ## indexer.js — passes and single files (§5.8)
 
-- `runPass(cfg, opts) → result`, opts `{full, limitFiles, quiet, log, onFile}` (`log(text)` prints progress and
-  errors unless `quiet`; `onFile(status, entry)` after each file). Steps: take the lock (`acquireLock`; if held,
-  return `{skipped: 'locked', ...zero counts}`); swap in a leftover `xcue.db.new` only when it has meta `built_at`,
-  else delete it; a changed pass drains `pending` (moved to `pending.drain`, an empty `pending` left behind, busy
-  paths appended back); walks (`walk.walkSources` plus `git.gitEntries` per git source; a failing git source and a
-  missing dir root keep their docs that pass); logs each walk bound (`index-bound`); deletes docs not seen (not with
-  `limitFiles`); then per file: unchanged when source, relpath, size and mtime (within 1 ms) are equal (git: source,
-  relpath, blob and ref), else read and hash; same sha256 updates size and time only; a sha256 equal to another
+- `runPass(cfg, opts) → result`, opts `{full, limitFiles, quiet, log, onFile}` (`log(text)` prints progress and errors
+  unless `quiet`; `onFile(status, entry)` after each file). Throws before taking the lock when `full` and `limitFiles`
+  are both set (a rebuild of some files would drop the others). A pass that throws as a whole (corrupt or locked DB,
+  pending I/O, ...) writes one `xcue.log` line (where `index`) and rethrows; the lock is released. Steps: take the lock
+  (`acquireLock`; if held, return `{skipped: 'locked', ...zero counts}`); swap in a leftover `xcue.db.new` only when it
+  has meta `built_at`, else delete it; a changed pass drains `pending` (moved to `pending.drain`, an empty `pending`
+  left behind, busy paths appended back); walks (`walk.walkSources` plus `git.gitEntries` per git source); logs each
+  walk bound (`index-bound`, `walk.boundText`); deletes docs not seen (not with `limitFiles`), except those the keep
+  rules below protect; then per file: unchanged when source, relpath, size and mtime (within 1 ms) are equal (git:
+  source, relpath, blob and ref), else read and hash; same sha256 updates size and time only; a sha256 equal to another
   doc's (lowest id with `n_chunks > 0` and no `dup_of`) stores a copy (`dup_of`, `n_chunks` 0, the target's
   `superseded`); a grown `log` file whose first old-size bytes hash to the stored sha256 redoes only the chunks from
-  `logTailStart` on; else the doc is reindexed. One transaction per file, every decision made on a fresh row under
-  `BEGIN IMMEDIATE`. Copies of a doc that changed or went away are repaired in the same transaction: repointed to
-  another doc with the old content, else the first is reindexed in its place and the others point to it. Git blobs
-  come from one `cat-file --batch` per 500, commit times from one `git log` per repo and ref. Then `df` is refreshed
-  (df empty, more than 5% of chunks changed, or `df_at` older than 24 h), `meta.pass_stats` and `meta.last_pass` are
-  written, session files older than 7 days are removed (`seen.cleanup`), `index.last` is written, and the lock is
-  released. `full` builds `xcue.db.new` with `store.openBuild` (refreshes df, writes `built_at` last), closes it,
-  calls `store.swapIn`, and on success drains `pending` into the new index; on failure `.new` is kept for the next
-  pass.
+  `logTailStart` on, provided the stored chunks were cut as a log there (no stored chunk spans the tail start, and the
+  chunk at it has `date_src` `'log'`; else, as for a doc chunked as Markdown before a log rule matched it, the full
+  path); else the doc is reindexed. One transaction per file, every decision made on a fresh row under
+  `BEGIN IMMEDIATE`. A file is `lstat`-ed, then read, outside the transaction; under the lock it is `lstat`-ed again,
+  and read again when its size or mtime changed, so a writer that read it before another writer's newer commit (a pass
+  racing post-edit) never stores the older text last; the stored size and mtime are those of the read. Copies of a doc
+  that changed or went away are repaired in the same transaction: repointed to another doc with the old content, else
+  the first is reindexed in its place and the others point to it. Git blobs come from one `cat-file --batch` per 500,
+  commit times from one `git log` per repo and ref. Then `df` is refreshed (df empty, more than 5% of chunks changed, or
+  `df_at` older than 24 h), `meta.pass_stats` and `meta.last_pass` are written, session files older than 7 days are
+  removed (`seen.cleanup`), `index.last` is written, and the lock is released. Keep rules (a pass does not delete these
+  unseen docs, because the walk could not see all of their source): docs under a dir root that is missing (an unmounted
+  drive); docs of a git source whose listing failed; and, of a dir source with any bounds entry (`files`, `depth`,
+  `unreadable`), a doc that `walk.resolveFile` still takes with `limits.maxDepth` lifted (so a doc the depth bound hid
+  is kept) or whose file cannot be `lstat`-ed now (an error other than ENOENT/ENOTDIR). No kept doc may match the deny
+  list. `full` builds `xcue.db.new` with `store.openBuild`. The walk runs while `.new` exists, so edits meanwhile go to
+  `pending`. Kept docs of a bounded source that have an entry are read again into `.new`; if any other kept doc cannot
+  be read now (a missing root, a failed git listing, an unreadable file), nothing is built: `.new` is removed,
+  `pending` is drained into the live index, the old index stays, and the result has `refused: 'incomplete-walk'`,
+  `swapped: false` and one error per source. Else it refreshes df, writes `built_at` last, closes it, calls
+  `store.swapIn`, and on success drains `pending` into the new index; on failure `.new` is kept for the next pass.
   Result: `{files, indexed (appends included), appended, unchanged, copies, deleted (every doc removed), chunks
   (inserted), secretHits, denied, bounds, errors: [strings], ms, pending (paths drained), swapped, dfRefreshed,
-  sessionsRemoved, skipped?: 'locked'}`.
+  sessionsRemoved, skipped?: 'locked', refused?: 'incomplete-walk'}`.
 - `listPass(cfg) → {files: [{source, path, kind, rel, repo?, ref?}], denied: {rule: n}, bounds, rules: {log, list,
   header}, errors}` — what a pass would read; reads no content and opens no index.
-- `indexPath(db, cfg, abs, ctx?) → 'indexed' | 'unchanged' | 'copy' | 'removed' | 'skipped'` — one file by absolute
-  path (via `walk.resolveFile`) on a write connection; removes the doc when the file is gone or no longer belongs to
-  a source; `'skipped'` for git docs (passes only) and paths that are not docs; copy handling as in a pass.
+- `indexPath(db, cfg, abs, ctx?) → 'indexed' | 'unchanged' | 'copy' | 'removed' | 'skipped'` — one file by absolute path
+  (via `walk.resolveFile`, which gives the walk's spelling) on a write connection; removes the doc when the file is gone
+  or no longer belongs to a source (on win32 a path that is no longer a file is also looked up `COLLATE NOCASE`, so a
+  gone file named in another letter case still removes its doc), except a doc the passes keep beyond `limits.maxDepth`
+  (the walk would take it with the depth bound lifted), which is read again; `'skipped'` for git docs (passes only)
+  and paths that are not docs; copy handling as in a pass.
 - `reindexOrPend(cfg, abs, opts?) → status | 'pending'` — post-edit entry point, opts `{busyTimeout}`. `'skipped'`
   under `XCUE_DRY`, for an existing file outside every source (before SQLite loads) and when no `xcue.db` exists yet;
   `'pending'` (path appended to `<indexDir>/pending`) while `building()` or when the DB is busy; else `indexPath`.
@@ -234,96 +296,121 @@ Every git call drops the variables that point git elsewhere (`GIT_DIR`, `GIT_WOR
   `lastPassMs(indexDir) → ms | 0` (from `index.last`), `building(indexDir) → boolean` (lock held and `xcue.db.new`
   present: writes to `xcue.db` would race the swap), `pendingPath(indexDir)`.
 - `evalSets(cfg) → [abs]`, `addEvalSet(cfg, file)` (atomic write of `eval-sets.json`).
-- Indexing one doc: title = `<source>/<rel>`; for each chunk from `records.chunkDoc`: scan title, heading and text
-  with the secret patterns (raw, before masking) — a hit drops the chunk and inserts
-  `secret_hit(doc, line, pattern, found_at)` (never the value); else insert the `chunk` row and the `fts` row
-  (`rowid = chunk.id`, `terms = terms.terms(mask(title) + '\n' + mask(heading) + '\n' + mask(text))`). The doc row:
-  `path` = absolute file path (native separators) or `<repo>@<ref>:<rel>`; `relpath` = rel; `size` = bytes hashed;
-  `mtime_ms` = rounded mtime (git: commit time at the ref, now if unknown); `superseded` from front matter;
-  `dropped` = chunks dropped by the secret scan; `meta.chunks_changed` += chunks deleted + inserted.
+- Indexing one doc: the bytes are decoded with `chunk.decodeText` (UTF-16LE BOM, else UTF-8; BOM dropped), as Read
+  decodes them; hashes and sizes stay on the raw bytes. Title = `<source>/<rel>`; for each chunk from
+  `records.chunkDoc`: scan the title, the heading, the chunk's line range in the file (each distinct range once, as
+  `xcue verify` reads it back) and then the chunk text (text from outside the range, such as a repeated table header)
+  with the secret patterns (raw, before masking); a chunk that overlaps a private-key block (`secrets.keySpans`) counts
+  as a hit too (pattern `private-key`). A hit drops the chunk and inserts `secret_hit(doc, line, pattern, found_at)`
+  (never the value; `line` is the file line of the hit, the block start for a key block, else the chunk's first line);
+  else insert the `chunk` row and the `fts` row (`rowid = chunk.id`, `terms = terms.terms(mask(title) + '\n' +
+  mask(heading) + '\n' + mask(text))`). The doc row: `path` = absolute file path (native separators, the walk's
+  spelling) or `<repo>@<ref>:<rel>`; `relpath` = rel; `size` = bytes hashed; `mtime_ms` = rounded mtime of the read
+  (git: commit time at the ref, now if unknown); `superseded` from front matter; `dropped` = chunks dropped by the
+  secret scan; `meta.chunks_changed` += chunks deleted + inserted.
 
 ## query.js — search, freshness, snippets (§6, §5.8 item 3, §2.3)
 
-- `search(db, cfg, text, opts) → result`, opts `{mode: 'hook'|'find', exact, k, since, pathPart, source, typo}`.
-  Result: `{mode, forms, selected, rare, hits, silent, error, typo: [{from, to}], postings}`. `silent` is `null` or one
-  of `'no-forms'`, `'no-rare'` (hook mode only; decided before any FTS query), `'no-hits'`, `'fts-error'` (logged with
+- `search(db, cfg, text, opts) → result`, opts `{mode: 'hook'|'find', exact, k, since, pathPart, source, typo}`. Result:
+  `{mode, forms, selected, rare, hits, silent, error, typo: [{from, to}], postings}`. `silent` is `null` or one of
+  `'no-forms'`, `'no-rare'` (hook mode only; decided before any FTS query), `'no-hits'`, `'fts-error'` (logged with
   where = `fts-error`). OR mode: forms from `promptForms` (cut at `hook.maxPromptChars`), stemmed with one cached
-  `store.stemmer()` for the df lookup (a term missing from df counts 0, so rare); sorted by df and taken while the
-  df sum stays within `hook.budget`, at most 32 — the rarest form is always taken. A selected form is rare when its
-  df is at most `max(20, hook.rareDf × chunks)`. Exact mode: `exactQuery`. Ranking
-  (§6.3): `bm25` with `LIMIT 50` (1,000 in find mode with filters), joined to chunk and doc, sorted superseded last,
-  score rounded to 6 decimals, `tool_date` newest first (missing last), FTS order; best chunk per doc (copies have no
-  chunks, so they fold into their original). Filters: `since` (chunk date), `pathPart` (case-insensitive), `source`.
-  Hook mode keeps only hits holding a rare form (a second MATCH restricted to the candidate rowids, skipped when every
-  selected form is rare) and returns up to 50 docs; find mode slices to `opts.k` when given. `exactId` is set by the
-  same restricted MATCH over the selected id forms (`isIdForm`). Typo fallback (§6.6) when `opts.typo` or
-  `hook.typo`. Hit: `{chunkId, docId, path, kind, repo, ref, relpath, source, start, end, score, date, toolDate,
-  superseded, size, mtimeMs, exactId}`.
-- `run(cfg, text, opts) → result` — opens the read DB (`{silent: 'no-index'}` with empty arrays if missing),
-  `search`, then, unless `XCUE_DRY`, `opts.fresh === false` or `indexer.building()`, stats the files of the first `k`
-  hits (`opts.k`, else `hook.k` in hook mode, 8 in find mode): a changed file under 1 MB, or a file that is gone, goes
-  to `indexer.indexPath` on a write DB with `busy_timeout` 500 ms, and the search runs once more. Busy errors are
-  ignored; others are logged as `query-refresh`.
-- `snippet(hit, forms, cfg) → {heading, snippet}` — read live from the file (git: `git cat-file blob <ref>:<rel>`):
-  `heading` is the trail at `hit.start`, else of the first heading inside the range (empty for non-prose files);
-  `snippet` starts at the first line holding a query form (whole token, else by stem), at most 600 characters,
-  whitespace collapsed, masked with `mask.makeMasker(cfg)` before cutting. Empty strings when the doc is unreadable.
+  `store.stemmer()` for the df lookup (a term missing from df counts 0, so rare); sorted by df and taken while the df
+  sum stays within `hook.budget`, at most 32 — the rarest form is always taken. A selected form is rare when its df is
+  at most `max(20, hook.rareDf × chunks)`. Exact mode: `exactQuery`. Ranking (§6.3): `bm25` with `LIMIT 50` (1,000 in
+  find mode with filters), joined to chunk and doc, sorted superseded last, score rounded to 6 decimals, `tool_date`
+  newest first (missing last), FTS order; best chunk per doc (copies have no chunks, so they fold into their original).
+  Filters: `since` (chunk date), `pathPart` (case-insensitive, either separator: `sub/plan` matches a Windows path
+  `...\sub\PLAN.md` and a git path `repo@ref:sub/plan.md`), `source`. Hook mode keeps only hits holding a rare form (a
+  second MATCH over the candidates' rowid range, `rowid BETWEEN min AND max`, intersected with the candidates in JS: one
+  range scan of the posting lists the first MATCH read, where a rowid list would run the MATCH once per candidate;
+  skipped when every selected form is rare) and returns up to 50 docs; find mode slices to `opts.k` when given.
+  `exactId` is set by the same second MATCH over the selected id forms (`isIdForm`). Typo fallback (§6.6) when
+  `opts.typo` or `hook.typo`. Hit: `{chunkId, docId, path, kind, repo, ref, relpath, source, start, end, score, date,
+  toolDate, superseded, size, mtimeMs, exactId}`.
+- `run(cfg, text, opts) → result` — opens the read DB (`{silent: 'no-index'}` with empty arrays if missing), `search`,
+  then, unless `XCUE_DRY` or `opts.fresh === false`, stats the files of the hits `opts.shown(res)` returns (the prompt
+  hook: its picks after the seen-set and the epoch cap), else of the first `k` hits (`opts.k`, else `hook.k` in hook
+  mode, 8 in find mode): a changed file under 1 MB, or a file that is gone, goes to `indexer.indexPath` on a write DB
+  with `busy_timeout` 50 ms (a prompt never waits long on a pass's write lock), and the search runs once more. While
+  `indexer.building()`, or when the DB is busy, the stale paths are appended to `<indexDir>/pending` instead, for the
+  next pass; busy errors are not logged, others are logged as `query-refresh`. After the rerun, a different unseen hit
+  is not stat'ed in this prompt; the next prompt that shows it checks it.
+- `snippet(hit, forms, cfg) → {heading, snippet}` — read live from the file and decoded as the indexer decodes it
+  (`chunk.decodeText`; git: `git cat-file blob <ref>:<rel>` with git.js's env and cwd): `heading` is the trail at
+  `hit.start`, else of the first heading inside the range (empty for non-prose files); `snippet` starts at the first
+  line holding a query form (whole token, else by stem), at most 600 characters, whitespace collapsed, masked with
+  `mask.makeMasker(cfg)` before cutting. Empty strings when the doc is unreadable.
 - Also exported: `refresh(cfg, hits)`, `within1(a, b)`, `typoWords(text, maxChars)`, `cmpToolDate(a, b)` and the
-  constants `FTS_LIMIT`, `MAX_FORMS`, `MIN_RARE_DF`, `REFRESH_MAX_BYTES`, `SNIPPET_CHARS`.
+  constants `FTS_LIMIT`, `MAX_FORMS`, `MIN_RARE_DF`, `REFRESH_MAX_BYTES`, `SNIPPET_CHARS`. `find` reads a heading trail
+  with `parseBlocks`, so trail titles are cut at `TITLE_MAX` as in the index.
 
 ## pointer.js, eval.js (§2.1, §10)
 
 - `pointer.display(hit, cwd) → 'path:first-last'` (relative to `cwd` when under it, else absolute; git:
-  `<absolute repo>@<ref>:<relpath>:<first>-<last>`). `pointer.docDisplay(abs, cwd)` (Windows path rules when either
-  path is a Windows path). `pointer.line(prefix, items, maxChars) → string | null` (items joined with `SEP` = ` · `,
-  whole line ≤ maxChars, an item that does not fit is dropped and later ones still tried; no cap when maxChars is not
-  a number; null when no item fits). `PREFIX_PROMPT = 'xcue pointers (unverified until read): '`,
+  `<absolute repo>@<ref>:<relpath>:<first>-<last>`). `pointer.key(hit) → display(hit, '')`, the seen-set key: the
+  location without the cwd (the stored absolute path, or `repo@ref:relpath`, plus `:first-last`), so a `cd` in the
+  session does not make a pointer new again. `pointer.docDisplay(abs, cwd)` (Windows path rules when either path is a
+  Windows path). `pointer.line(prefix, items, maxChars) → string | null` (items joined with `SEP` = ` · `, whole line ≤
+  maxChars, an item that does not fit is dropped and later ones still tried; no cap when maxChars is not a number; null
+  when no item fits). `PREFIX_PROMPT = 'xcue pointers (unverified until read): '`,
   `PREFIX_CHANGED = 'xcue changed since you read them: '`, `PREFIX_CUT = 'xcue cut from your copy: '`.
-- `eval.runEval(cfg, file, {k, cwd})` — §10 item 4: registers the set (`indexer.addEvalSet`, even under `XCUE_DRY`)
-  and removes it from the index if it was indexed (its hits are ignored either way); recall and MRR at k (default 8)
-  and at 3 in find mode (exact mode for questions named in `"exact"`), and the hook policy (hook-mode search plus
-  `speak`) as right / silent / wrong. `eval.runMisses(cfg, {k, cwd})` — §10 item 5, from `<XCUE_HOME>/MISSES.md`.
-  `eval.runPrompts(cfg, file, {cwd, hookSample, hookScript})` — §10 item 6: a transcript `.jsonl`, a folder of them,
-  a one-prompt-per-line file or JSONL of `{prompt, session_id, agent_id}`; classifies with `hookio.classify`,
-  simulates seen-set and epoch cap per session and epoch, and times the real hook process on up to 20 prompts
-  (`XCUE_DRY=1`). Each returns a report (`type: 'eval' | 'misses' | 'prompts'`); `eval.format(report)` renders it.
-  `runEval` and `runMisses` throw when `xcue.db` is missing. `eval.speak(cfg, res, {pointers: Set, chars}, cwd) →
-  {silent} | {line, items, hits}` is the hook's choice (seen, epoch cap with the exactId exception, `hook.k`,
-  `pointer.line`, `too-long`); `hook-prompt.js` keeps an inline copy so a prompt never loads the indexer. Also
-  exported: `evaluate`, `parseAnswer`, `pathMatches`, `answerMatches`, `loadQuestions`, `parseMisses`,
-  `collectPrompts`, `recordOf`, `typedText`, `pct`.
+- `eval.runEval(cfg, file, {k, cwd})` — §10 item 4: registers the set (`indexer.addEvalSet`, even under `XCUE_DRY`) and
+  removes it from the index if it was indexed (its hits are ignored either way); recall and MRR at k (default 8) and at
+  3 in find mode (exact mode for questions named in `"exact"`), and the hook policy (hook-mode search plus `speak`) as
+  right / silent / wrong. `eval.runMisses(cfg, {k, cwd})` — §10 item 5, from `<XCUE_HOME>/MISSES.md`.
+  `eval.runPrompts(cfg, file, {cwd, hookSample, hookScript})` — §10 item 6: a transcript `.jsonl`, a folder of them, a
+  one-prompt-per-line file or JSONL of `{prompt, session_id, agent_id}`; classifies with `hookio.classify`. A
+  transcript's typed prompts are its user rows (not meta rows, compaction summaries, local-command output, interrupts or
+  `!` bash-mode rows: `<bash-input>`, `<bash-stdout>`, `<bash-stderr>`, `<bash-exit-code>`, which do not go through
+  UserPromptSubmit) and its `queued_command` attachments (a prompt typed mid-turn or a task notification, read from
+  `attachment.prompt`; not `isMeta`, not `carriedByCompaction`, `commandMode` `prompt` or `task-notification`). Scope
+  gates like the hook: a searchable prompt whose cwd is known and outside every scope is silent `out-of-scope` and not
+  searched, changes no seen state and is not timed; a prompt with no known cwd counts as in scope; the report keeps
+  `scope {in, out, unknown}`. It simulates seen-set and epoch cap per session and epoch, and times the real hook process
+  on up to 20 searched prompts (`XCUE_DRY=1`). Each returns a report (`type: 'eval' | 'misses' | 'prompts'`);
+  `eval.format(report)` renders it. `runEval` and `runMisses` throw when `xcue.db` is missing. A question set's path is
+  compared case-insensitively with either separator on win32 when it is excluded from hits and removed from the index.
+  `eval.speak(cfg, res, {pointers: Set of pointer.key, chars}, cwd) → {silent} | {line, items, keys, hits}` is the
+  hook's choice (seen by `pointer.key`, epoch cap with the exactId exception, `hook.k`, `pointer.line`, `too-long`);
+  `hook-prompt.js` keeps an inline copy so a prompt never loads the indexer. Also exported: `evaluate`, `parseAnswer`,
+  `pathMatches`, `answerMatches`, `loadQuestions`, `parseMisses`, `collectPrompts`, `recordOf`, `typedText`, `pct`.
 
 ## seen.js, transcript.js, log.js, hookio.js (§2, §6.5, §10)
 
-- `seen.load(indexDir, sessionId) → state`:
-  `{v: 1, session, epoch: 0, chars: 0, pointers: [], offset: 0, touched: {abs: ms}, skills: {name: {path, ms}},
-  reported: {abs: mtimeMs}, updated}`; a fresh state when the file is missing, corrupt, another version, or holds
-  another session id. `seen.save(indexDir, state) → boolean` (atomic tmp + rename with a short retry; false and
-  nothing written under `XCUE_DRY`), `seen.newEpoch(state)` (epoch + 1, pointers and chars reset),
-  `seen.cleanup(indexDir, maxAgeMs = 7 days) → removed` (by file age, stray `.tmp` too; nothing under `XCUE_DRY`).
-  Also exported: `MAX_AGE_MS`, `sanitize`, `sessionsDir`, `fileFor`, `fresh`.
-- `transcript.scan(file, state, {cwd, home, budgetMs, firstBytes, readBytes}) → {start, offset, bytes, parsed,
-  touches, skills, stopped: 'eof' | 'budget' | 'missing'}` — incremental from `state.offset` (reset to 0 if the file
-  shrank; an offset inside a line skips to the next line; first scan limited to the last 64 MB; time budget 3 s; a
-  partial last line is left for the next scan). Records `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit` paths
-  (resolved against cwd) into `state.touched` and `Skill` names into `state.skills` (path resolved to
-  `<cwd>/.claude/skills/<name>/SKILL.md`, else `~/.claude/skills/<name>/SKILL.md`; not recorded when neither exists;
-  names with `:` or path separators are skipped; the resolved path is also touched). The time of a touch is the
-  timestamp of the line holding the matching `tool_result` (a result with `is_error: true` records nothing); a
-  `tool_use` still waiting for its result rewinds the offset to its line, unless it is at the scan's start, when its
-  own time is used. Times only go up. Lines with `isSidechain: true` are ignored. A missing file changes nothing.
+- `seen.load(indexDir, sessionId) → state`: `{v: 1, session, epoch: 0, chars: 0, pointers: [pointer.key], offset: 0,
+  touched: {abs: ms}, skills: {name: {path, ms}}, reported: {abs: mtimeMs}, updated}`; a fresh state when the file is
+  missing, corrupt, another version, or holds another session id. `seen.save(indexDir, state) → boolean` (atomic tmp +
+  rename with a short retry; false and nothing written under `XCUE_DRY`), `seen.newEpoch(state)` (epoch + 1, pointers
+  and chars reset), `seen.cleanup(indexDir, maxAgeMs = 7 days) → removed` (by file age, stray `.tmp` too; nothing under
+  `XCUE_DRY`). Also exported: `MAX_AGE_MS`, `sanitize`, `sessionsDir`, `fileFor`, `fresh`.
+- `transcript.scan(file, state, {cwd, home, configDir, budgetMs, firstBytes, readBytes}) → {start, offset, bytes,
+  parsed, touches, skills, stopped: 'eof' | 'budget' | 'missing'}` — incremental from `state.offset` (reset to 0 if the
+  file shrank; an offset inside a line skips to the next line; first scan limited to the last 64 MB; time budget 3 s; a
+  partial last line is left for the next scan). Records `Read` paths (resolved against cwd) into `state.touched`;
+  `Write`, `Edit`, `MultiEdit`, `NotebookEdit` only move the time of a path already there (a path the session only wrote
+  is not a candidate, §2.2); on win32 that path is matched without letter case and its time moves under the spelling
+  it was read with. `Skill` names go into `state.skills` (path resolved to
+  `<configDir>/skills/<name>/SKILL.md`, configDir being `opts.configDir`, else `$CLAUDE_CONFIG_DIR`, else
+  `<home>/.claude`, before `<cwd>/.claude/skills/<name>/SKILL.md`: on a name clash Claude Code 2.1.334 loads the
+  personal skill; not recorded when neither exists; names with `:` or path separators are skipped; the resolved path is
+  also touched). The time of a touch is the timestamp of the line holding the matching `tool_result` (a result with
+  `is_error: true` records nothing); a `tool_use` still waiting for its result rewinds the offset to its line, unless it
+  is at the scan's start, when its own time is used. Times only go up. Lines with `isSidechain: true` are ignored. A
+  missing file changes nothing.
 - `log.error(home, where, err)`, `log.pointer(home, record)` (adds `time` first when missing),
   `log.readPointers(home, sinceMs)` (the rotated `.1` first, bad lines skipped), `log.readErrors(home, sinceMs) →
   [{time, where, message}]`; both files rotate to `.1` past 10 MB; nothing is written under `XCUE_DRY`; nothing here
   throws. `home` falls back to `config.xcueHome()`. Also exported: `isDry()`, `logsDir`, `errorFile`, `pointerFile`,
   `MAX_BYTES`.
 - `hookio.readInput(stream = stdin) → Promise<object>` (`{}` for empty input, a terminal or a non-object; rejects on
-  invalid JSON), `hookio.emit(eventName, text, out = stdout) → Promise<boolean>` (prints the `hookSpecificOutput`
-  JSON; nothing for empty text; resolves when written), `hookio.classify(input, cfg) → 'subagent' | 'empty' |
-  'notification' | 'slash' | 'prompt'` (§2.4, checked in that order: `agent_id`, a blank prompt, `<task-notification>`
-  or a leading `hook.skipTags` tag, a first word `/name` with no second `/`; a notification is `'prompt'` when
-  `hook.notifications` is `'on'`), `hookio.arm(cfg, sessionId) → 'on' | 'off'` (32-bit
-  FNV-1a of the UTF-8 session id, even → on, when `hook.ab`, else `'on'`), `hookio.fnv1a(s)`.
+  invalid JSON with `hook input is not valid JSON (N bytes)`, never quoting the input, which is the prompt),
+  `hookio.emit(eventName, text, out = stdout) → Promise<boolean>` (prints the `hookSpecificOutput` JSON; nothing for
+  empty text; resolves when written), `hookio.classify(input, cfg) → 'subagent' | 'empty' | 'notification' | 'slash' |
+  'prompt'` (§2.4, checked in that order: `agent_id`, a blank prompt, `<task-notification>` or a leading `hook.skipTags`
+  tag, a first word `/name` with no second `/`; a notification is `'prompt'` when `hook.notifications` is `'on'`),
+  `hookio.arm(cfg, sessionId) → 'on' | 'off'` (32-bit FNV-1a of the UTF-8 session id, even → on, when `hook.ab`, else
+  `'on'`), `hookio.fnv1a(s)`.
 
 ## Hooks (scripts/hook-*.js)
 
@@ -332,25 +419,35 @@ Each hook returns at once on `XCUE=off`, reads stdin, returns when `config.load(
 records is `Math.round(performance.now())`, Node's start included.
 
 - `hook-prompt.js`: out of scope → nothing, not even a record. A kind other than `'prompt'` → record with silent
-  `skip-<kind>`, no SQLite. Else `query.run(cfg, prompt, {mode: 'hook', k: hook.k})`, then the `eval.speak` rules
-  inline; the seen state is saved before printing; the A/B off arm records and logs but prints nothing. Record:
-  `{time, session, epoch, kind, silent, forms (count), rare (count), pointers: [{path, doc, lines: 'a-b', rank}],
-  chars, ms, arm, event: 'prompt', cwd}`; `path` is the doc as shown (relative, absolute or `repo@ref:relpath`),
-  `doc` the stored path, `rank` the 1-based position in the hits. Silence reasons: `skip-notification`,
-  `skip-slash`, `skip-subagent`, `skip-empty`, `no-index`, `no-forms`, `no-rare`, `no-hits`, `fts-error`, `seen`,
-  `epoch-cap`, `too-long`. Never a prompt word.
+  `skip-<kind>`, no SQLite. Else `query.run(cfg, prompt, {mode: 'hook', k: hook.k, shown})`, where `shown` runs the
+  choice below, so freshness checks the hits this prompt would show; then the `eval.speak` rules inline (the seen-set
+  holds `pointer.key`, the line shows `pointer.display` relative to the cwd); the seen state is saved before printing.
+  The A/B off arm computes, records and logs the same and prints nothing: its record keeps the pointers it would have
+  given, `chars: 0`, and the line length as `wouldChars`. Record: `{time, session, epoch, kind, silent, forms (count),
+  rare (count), pointers: [{path, doc, lines: 'a-b', rank}], chars (injected), wouldChars? (off arm), ms, arm, event:
+  'prompt', cwd}`; `path` is the doc as shown (relative, absolute or `repo@ref:relpath`), `doc` the stored path, `rank`
+  the 1-based position in the hits. Silence reasons: `skip-notification`, `skip-slash`, `skip-subagent`, `skip-empty`,
+  `no-index`, `no-forms`, `no-rare`, `no-hits`, `fts-error`, `seen`, `epoch-cap`, `too-long`. Never a prompt word.
 - `hook-session-start.js`: `agent_id` or out of scope → nothing. `startup`, `resume`, `clear` start a detached
   `node --no-warnings xcue.js index --changed --quiet` (`detached`, `stdio: 'ignore'`, `windowsHide`, `unref`) unless
-  `XCUE_DRY`, `indexer.lockHeld`, or `index.last` is under 10 minutes old (no SQLite); `clear` also starts a new
-  epoch. `compact`: `seen.load`, `transcript.scan` (errors logged, the hook goes on), `seen.newEpoch`; changed items
-  are touched `'file'` docs in the index (`COLLATE NOCASE` on win32) whose current mtime is later than touch + 1 s and
-  not already reported at that mtime, newest first; cut items are loaded skills whose SKILL.md (CR removed) is longer
-  than `compact.skillCutChars`, from the line holding character `max(0, cut − 200)` to the last line, newest load
-  first, none for a path already changed. At most `compact.maxPaths` items, changed first, one line with
-  `PREFIX_CHANGED` (cut items then end ` (cut from your copy)`) or, with cut items only, `PREFIX_CUT`; no character
-  cap. The line counts against the new epoch; reported mtimes are kept. Record: `{time, session, epoch (the new
-  one), kind: 'compact', silent: null | 'no-changes', pointers: [{path, doc, lines? (cut items), rank, type:
-  'changed' | 'cut'}], chars, ms, arm, event: 'compact', cwd}`.
+  `XCUE_DRY`, `indexer.lockHeld`, or `index.last` is under 10 minutes old (no SQLite); `clear` also starts a new epoch.
+  `compact`: `seen.load`, `transcript.scan` (errors logged, the hook goes on), `seen.newEpoch`, then `seen.save` (the
+  new epoch holds even if the hook is stopped at its timeout later); changed items are touched `'file'` docs in the
+  index (doc paths read once; on win32 matched lower-cased, a doc touched under several spellings counting its latest
+  touch) whose current mtime is later than touch + 1 s and not already reported at that mtime, newest first; cut items
+  are loaded skills whose kept copy Claude Code cuts (2.1.334: the copy is `Base directory for this skill: <dir>\n\n`
+  plus SKILL.md after a BOM and the front matter, CRs kept, cut when
+  `Math.round(length / 4) > compact.skillCutChars / 4` to its first `skillCutChars − 100` characters), from the line
+  holding the file character 200 before the cut to the last line, newest load first, none for a path already changed.
+  Not modelled: the 25,000-token budget across all loaded skills, skills still in the kept message tail, and
+  `$ARGUMENTS`/`${CLAUDE_SKILL_DIR}` substitution; the 200-character overlap absorbs small shifts. A cut item is given
+  again at every compaction while the skill stays loaded (the harness re-attaches the cut copy each time). At most
+  `compact.maxPaths` items, changed first, one line with `PREFIX_CHANGED` (cut items then end ` (cut from your copy)`)
+  or, with cut items only, `PREFIX_CUT`; no character cap. The line counts against the new epoch; reported mtimes are
+  kept. Record: `{time, session, epoch (the new one), kind: 'compact', silent: null | 'no-changes', pointers: [{path,
+  doc, lines? (cut items), rank, type: 'changed' | 'cut'}], chars (injected; 0 for the A/B off arm), wouldChars? (off
+  arm), ms, arm, event: 'compact', cwd}`. Required (by tests) it runs nothing and exports
+  `{changedDocs, skillCuts, compact}`.
 - `hook-post-edit.js`: runs for subagents too; nothing under `XCUE_DRY`. Before anything heavy loads it lets a path
   through only when it ends in `.md`, or a source has `headers` globs, or a dir source includes non-`.md` globs, or a
   file source has that base name; then `walk.resolveFile(cfg, abs, makeDeny(cfg))` (null → exit before the indexer
@@ -365,14 +462,39 @@ at least one of the flags). Options are strict (an unknown option or bad value i
 loads); `--` ends them. Exit code 0 on success, 1 on findings (`verify`, `doctor` with a FAIL line) or errors (no
 config, no index for `find`/`verify`/`eval`, an FTS error, a pass with errors), 2 on usage errors. Details:
 - The CLI filters node:sqlite's ExperimentalWarning itself, so running it through its shebang is quiet.
+- At load it sets `NoDefaultCurrentDirectoryInExePath=1` when absent (Claude Code sets it for its own children), so on
+  Windows a bare `git` or `claude` is never taken from the current folder, by the CLI or by anything it starts; doctor's
+  `claude --version` also runs with `cwd` = Node's folder.
 - `init` with an existing config prints `config exists: <path> (use --force to overwrite)` and exits 0.
-- `index`: one summary line (`--quiet` prints nothing); a pass skipped because another holds the lock exits 0.
-  `--changed`, `--full` and `--list` are mutually exclusive.
+- `index`: one summary line (`--quiet` prints nothing), then one `walk bound hit: <walk.boundText>` line per bound; a
+  pass skipped because another holds the lock exits 0. `--changed`, `--full` and `--list` are mutually exclusive;
+  `--full` with `--limit-files` is a usage error. A `--full` summary ends `new index swapped in`,
+  `new index kept as xcue.db.new` (the swap failed) or `old index kept` (refused: the walk could not see docs the index
+  holds; its errors exit 1).
 - `find --json` prints `{hits: [{rank, pointer, path, kind, repo, ref, relpath, source, start, end, score, date,
   toolDate, superseded, heading, snippet}], note}`; text mode ends with the note line; `no hits` exits 0.
-- `doctor --names` prints only the weak-names report (from the index, or from `listPass` before any index).
-- `verify` lists docs gone from disk as `not checked`, not as findings.
-- `stats` reads transcripts under `$CLAUDE_CONFIG_DIR/projects` when set, else `~/.claude/projects`; a pointer
-  counts as opened by a Read or Grep of its path, or a Bash command naming it (git docs: `ref:relpath`), after the
-  record and before the next `compact_boundary`.
+- `doctor`: the config line, then each `cfg.warnings` entry as a `warn` line (never FAIL; a missing field is fine); per
+  source an `ok` line, or `warn` when it is missing, when a dir root or file path is itself a symlink or junction
+  (naming its target from readlink, else realpath, and suggesting the target path), or when `git.checkSource` refuses a
+  git source (first line of its message); walk bounds from `pass_stats`; one line per record rule (`records[i]` and its
+  match) and per headers glob of each source with its count and up to 20 paths, from the index's doc table with the
+  indexer's attribution (headers first, then the first matching record rule; a record rule with no file is `warn`, a
+  headers glob with none is `--`); a `secrets.extra` pattern that is invalid, matches the empty string or is not linear
+  on 1 MB is FAIL; the skill cut line names the 100-character marker. Without a config (missing or unparsable) it still
+  checks the logs under the default `XCUE_HOME`, prints a `--` line naming the skipped checks, ends with the
+  `N problems, M warnings` summary and exits 1.
+- `doctor --names` prints only the weak-names report (from the index, or from `listPass` before any index), with the §3
+  generic list exactly; a folder is generic when its name is on that list or is only a date (a numeric date needs a
+  19xx/20xx year, a real month and day and a valid time).
+- `verify` re-reads each doc decoded as the indexer decodes it and reports a stored range that holds a secret, or that
+  overlaps a private-key block (`secrets.keySpans`, pattern `private-key`). It lists docs gone from disk (ENOENT,
+  ENOTDIR) as `not checked`, not as findings; a doc it cannot read (EISDIR, EACCES, EBUSY, a git source whose `cat-file`
+  failed, reported as `git source unreadable: <cause>`) is listed as `not checked` too, the summary adds
+  `; N docs could not be read`, and it exits 1.
+- `stats` reads transcripts under `$CLAUDE_CONFIG_DIR/projects` when set, else `~/.claude/projects`; a pointer counts as
+  opened by a Read or Grep of its path, or a Bash command naming it (git docs: `ref:relpath`), after the record and
+  before the next `compact_boundary`. A record of the A/B off arm never counts as spoken (silence reason `ab-off`) and
+  adds no characters per epoch; the totals count only printed pointers, while the per-arm lines also count the off arm's
+  would-be pointers and their opens, and add `would have spoken N times, M chars` (from `wouldChars`, else `chars` for
+  records written before it existed).
 - `eval --json` prints the reports keyed `eval`, `misses`, `prompts`.

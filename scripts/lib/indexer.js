@@ -14,6 +14,7 @@ const secrets = require('./secrets');
 const seen = require('./seen');
 const log = require('./log');
 const { makeMasker } = require('./mask');
+const { splitLines, decodeText } = require('./chunk');
 const { terms } = require('./terms');
 const { makeDeny } = require('./deny');
 
@@ -34,8 +35,10 @@ const DOC_COLS = 'id, source, kind, path, repo, ref, relpath, size, mtime_ms, sh
 
 const SQL = {
   docByPath: `SELECT ${DOC_COLS} FROM doc WHERE path = ?`,
+  // win32 only, for a path that is no longer a file: its spelling may differ in letter case from the walk's.
+  docByPathNocase: `SELECT ${DOC_COLS} FROM doc WHERE kind = 'file' AND path = ? COLLATE NOCASE ORDER BY id LIMIT 1`,
   docById: `SELECT ${DOC_COLS} FROM doc WHERE id = ?`,
-  allDocs: 'SELECT id, path, kind FROM doc',
+  allDocs: 'SELECT id, path, kind, repo, relpath FROM doc',
   insDoc: `INSERT INTO doc(source, kind, path, repo, ref, relpath, size, mtime_ms, sha256, blob, n_chunks, dropped,
     dup_of, superseded, indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   updDoc: `UPDATE doc SET source = ?, kind = ?, path = ?, repo = ?, ref = ?, relpath = ?, size = ?, mtime_ms = ?,
@@ -54,6 +57,10 @@ const SQL = {
   ftsDelFrom: 'DELETE FROM fts WHERE rowid IN (SELECT id FROM chunk WHERE doc = ? AND line_start >= ?)',
   chunkDelFrom: 'DELETE FROM chunk WHERE doc = ? AND line_start >= ?',
   hitDelFrom: 'DELETE FROM secret_hit WHERE doc = ? AND line >= ?',
+  // An append redoes the tail only when the stored chunks were cut as a log there: none spans the tail start, and
+  // the chunk at it is a dated log entry (a doc chunked as Markdown before a log rule matched it fails both).
+  spansFrom: 'SELECT 1 AS x FROM chunk WHERE doc = ? AND line_start < ? AND line_end >= ? LIMIT 1',
+  srcAt: 'SELECT date_src FROM chunk WHERE doc = ? AND line_start = ? LIMIT 1',
   insChunk: 'INSERT INTO chunk(doc, line_start, line_end, date, date_src, tool_date) VALUES (?, ?, ?, ?, ?, ?)',
   insFts: 'INSERT INTO fts(rowid, terms) VALUES (?, ?)',
   insHit: 'INSERT INTO secret_hit(doc, line, pattern, found_at) VALUES (?, ?, ?, ?)',
@@ -320,18 +327,30 @@ function gitTime(ctx, entry) {
   return times.get(entry.rel) || Date.now();
 }
 
-// {buf, times} or null when the file or blob is gone.
+// {buf, times, stat?} or null when the file or blob is gone. A file is stat'ed before it is read, so the stored size
+// and time are never newer than the bytes read (an edit in between only costs a re-read at the next pass); `stat` lets
+// the writer check under the write lock that the file is still what was read.
 function readContent(ctx, entry) {
   if (entry.kind === 'git') {
     const buf = git.catFiles(entry.repo, [entry.blob]).get(entry.blob);
     return buf ? { buf, times: { mtimeMs: gitTime(ctx, entry), toolSrc: 'git' } } : null;
   }
   try {
-    return { buf: fs.readFileSync(entry.abs), times: { mtimeMs: entry.mtimeMs, toolSrc: 'mtime' } };
+    const st = fs.lstatSync(entry.abs);
+    if (!st.isFile()) return null;
+    const buf = fs.readFileSync(entry.abs);
+    return { buf, times: { mtimeMs: st.mtimeMs, toolSrc: 'mtime' }, stat: { size: st.size, mtimeMs: st.mtimeMs } };
   } catch (e) {
     if (e.code === 'ENOENT' || e.code === 'ENOTDIR' || e.code === 'EISDIR') return null;
     throw e;
   }
+}
+
+// True when the file still has the size and time it had when it was read.
+function sameStat(abs, stat) {
+  let st;
+  try { st = fs.lstatSync(abs); } catch { return false; }
+  return st.isFile() && st.size === stat.size && st.mtimeMs === stat.mtimeMs;
 }
 
 // The entry of a stored doc, for re-indexing a copy outside the walk order.
@@ -369,13 +388,34 @@ function newlinesBefore(text, index) {
   return n;
 }
 
-// Secret scan on the raw title, heading and text; a hit drops the chunk and records where, never the value.
-function insertChunks(ctx, docId, entry, chunks) {
+// The secret in a chunk's line range of the file, as xcue verify reads it back: {pattern, line} or null. Pieces of one
+// long line share their range, so each range is scanned once.
+function rangeHit(ctx, lines, spans, cache, c) {
+  const key = c.start + ':' + c.end;
+  if (cache.has(key)) return cache.get(key);
+  let found = null;
+  const seg = lines.slice(c.start - 1, c.end).join('\n');
+  const hit = secrets.scan(seg, ctx.patterns);
+  if (hit) found = { pattern: hit.pattern, line: c.start + newlinesBefore(seg, hit.index) };
+  else {
+    // The base64 body of a private key matches no pattern line by line: a chunk in its block is dropped too.
+    const span = spans.find(([s, e]) => c.start <= e && c.end >= s);
+    if (span) found = { pattern: 'private-key', line: Math.max(c.start, span[0]) };
+  }
+  cache.set(key, found);
+  return found;
+}
+
+// Secret scan on the raw title, heading, text and line range; a hit drops the chunk and records where, never the
+// value. lines: the file's lines, which the chunk ranges count.
+function insertChunks(ctx, docId, entry, chunks, lines) {
   const { st, patterns, mask } = ctx;
   const title = entry.source + '/' + entry.rel;
   const titleHit = secrets.scan(title, patterns);
   const maskedTitle = mask(title);
   const foundAt = nowIso();
+  const spans = secrets.keySpans(lines);
+  const cache = new Map();
   let inserted = 0;
   let dropped = 0;
   for (const c of chunks) {
@@ -383,9 +423,14 @@ function insertChunks(ctx, docId, entry, chunks) {
     let line = c.start;
     let hit = titleHit || secrets.scan(heading, patterns);
     if (!hit) {
-      hit = secrets.scan(c.text, patterns);
-      if (hit) line = Math.min(c.end, c.start + newlinesBefore(c.text, hit.index));
+      const r = rangeHit(ctx, lines, spans, cache, c);
+      if (r) {
+        hit = r;
+        line = r.line;
+      }
     }
+    // Text from outside the range, such as a table header repeated in each piece of a long table.
+    if (!hit) hit = secrets.scan(c.text, patterns);
     if (hit) {
       st.insHit.run(docId, line, hit.pattern, foundAt);
       dropped++;
@@ -415,6 +460,12 @@ function saveDoc(ctx, id, values, nChunks, dropped, dupOf, superseded) {
   return id;
 }
 
+// As Claude Code's Read decodes a file (a UTF-16LE BOM, else UTF-8; a BOM dropped), so line ranges match what Read
+// shows. Hashes and sizes stay on the raw bytes.
+function decode(buf) {
+  return decodeText(buf);
+}
+
 function chunkInput(ctx, entry, text, times, fromLine) {
   return {
     text, relpath: entry.rel, source: entry.source, isHeader: entry.isHeader, cfg: ctx.cfg,
@@ -435,9 +486,10 @@ function writeDoc(ctx, entry, row, buf, sha, times) {
     saveDoc(ctx, oldId, values, 0, 0, target.id, target.superseded);
     status = 'copy';
   } else {
-    const res = records.chunkDoc(chunkInput(ctx, entry, buf.toString('utf8'), times));
+    const text = decode(buf);
+    const res = records.chunkDoc(chunkInput(ctx, entry, text, times));
     const id = saveDoc(ctx, oldId, values, 0, 0, null, res.superseded);
-    const r = insertChunks(ctx, id, entry, res.chunks);
+    const r = insertChunks(ctx, id, entry, res.chunks, splitLines(text));
     inserted = r.inserted;
     st.setCounts.run(r.inserted, r.dropped, id);
     status = 'indexed';
@@ -450,14 +502,15 @@ function writeDoc(ctx, entry, row, buf, sha, times) {
 
 // Redo only the tail of a grown log file (section 5.8). null when the log rule does not apply after all.
 function appendDoc(ctx, entry, row, buf, sha, times, fromLine) {
-  const res = records.chunkDoc(chunkInput(ctx, entry, buf.toString('utf8'), times, fromLine));
+  const text = decode(buf);
+  const res = records.chunkDoc(chunkInput(ctx, entry, text, times, fromLine));
   if (res.ruleType !== 'log') return null;
   const { st } = ctx;
   const deleted = st.countChunksFrom.get(row.id, fromLine).n;
   st.ftsDelFrom.run(row.id, fromLine);
   st.chunkDelFrom.run(row.id, fromLine);
   st.hitDelFrom.run(row.id, fromLine);
-  const r = insertChunks(ctx, row.id, entry, res.chunks);
+  const r = insertChunks(ctx, row.id, entry, res.chunks, splitLines(text));
   const nChunks = st.countChunks.get(row.id).n;
   const dropped = st.countHits.get(row.id).n;
   saveDoc(ctx, row.id, docValues(entry, buf.length, sha, times), nChunks, dropped, null, res.superseded);
@@ -536,15 +589,29 @@ function appendFrom(ctx, entry, row, buf) {
   if (!rule || rule.type !== 'log') return null;
   const head = buf.subarray(0, row.size);
   if (sha256(head) !== row.sha256) return null;
-  return records.logTailStart(head.toString('utf8'), rule);
+  const from = records.logTailStart(decode(head), rule);
+  if (!from) return null;
+  // Else the full path: an undated log or a last entry dropped for a secret is only slower there.
+  if (ctx.st.spansFrom.get(row.id, from, from)) return null;
+  const at = ctx.st.srcAt.get(row.id, from);
+  return at && at.date_src === 'log' ? from : null;
 }
 
 // Decided under the write lock on a fresh row: another writer (post-edit, a query-time refresh) may have changed or
-// removed the doc since it was read.
+// removed the doc since it was read. The file is checked under the lock too: when it changed since it was read, it is
+// read again, so a writer that read it before another writer's newer edit never stores the older text last.
 function applyContent(ctx, entry, content) {
-  const { buf, times } = content;
-  const sha = sha256(buf);
   return inTx(ctx.db, () => {
+    let c = content;
+    if (c.stat && !sameStat(entry.abs, c.stat)) {
+      c = readContent(ctx, entry);
+      if (!c) {
+        const gone = ctx.st.docByPath.get(entry.abs);
+        return gone && removeDocIn(ctx, gone.id) ? 'removed' : 'skipped';
+      }
+    }
+    const { buf, times } = c;
+    const sha = sha256(buf);
     const row = ctx.st.docByPath.get(entry.abs) || null;
     const same = row && row.source === entry.source && row.relpath === entry.rel;
     if (same && row.sha256 === sha) {
@@ -574,14 +641,27 @@ function processEntry(ctx, entry, content) {
   return applyContent(ctx, entry, c);
 }
 
+// The config with the depth bound lifted, for the docs a pass keeps although the bound hid them (D3): a doc beyond
+// limits.maxDepth is unseen, not gone. Not Infinity: the walk's limits fall back to the default for a number that is
+// not finite.
+function depthLifted(cfg) {
+  return { ...cfg, limits: { ...(cfg.limits || {}), maxDepth: Number.MAX_SAFE_INTEGER } };
+}
+
 function indexPathIn(ctx, abs) {
   const raw = String(abs);
   const file = path.resolve(raw);
   const entry = walk.resolveFile(ctx.cfg, file, ctx.deny);
   if (entry) return processEntry(ctx, entry);
-  const row = ctx.st.docByPath.get(file) || ctx.st.docByPath.get(raw);
+  let row = ctx.st.docByPath.get(file) || ctx.st.docByPath.get(raw);
+  // A gone file named in another letter case than the walk stored it (a lower-case drive letter in Claude's tool
+  // input): Windows paths are case-insensitive. A file that still exists gets the walk's spelling from resolveFile.
+  if (!row && process.platform === 'win32') row = ctx.st.docByPathNocase.get(file);
   // Git docs are refreshed by passes only.
   if (!row || row.kind === 'git') return 'skipped';
+  // A doc the passes keep beyond the depth bound is read again, as --full does, not removed.
+  const kept = walk.resolveFile(depthLifted(ctx.cfg), row.path, ctx.deny);
+  if (kept) return processEntry(ctx, kept);
   return removeByPath(ctx, row.path) ? 'removed' : 'skipped';
 }
 
@@ -591,28 +671,63 @@ function lstatQuiet(p) {
   try { return fs.lstatSync(p); } catch { return null; }
 }
 
-// Entries of every source, plus what must not be deleted although unseen: docs under a dir root that is missing
-// (an unmounted drive looks like an empty folder) and docs of a git source whose listing failed.
+// A file that cannot be looked at now (an unreadable folder, a share that fails), as opposed to one that is gone.
+function statUnknown(p) {
+  try {
+    fs.lstatSync(p);
+    return false;
+  } catch (e) {
+    return e.code !== 'ENOENT' && e.code !== 'ENOTDIR';
+  }
+}
+
+// Entries of every source, plus what must not be deleted although unseen, because the walk could not see all of a
+// source: docs under a dir root that is missing (an unmounted drive), docs of a git source whose listing failed, and
+// docs of a dir source whose walk stopped at a bound or an unreadable folder (section 5.2). Of a bounded source only
+// the docs the walk would take with the depth bound lifted are kept (with their entry), and those whose file cannot be
+// looked at now: a doc the depth bound hid is unseen, not gone. A doc the deny list now denies is never kept.
+// keep(doc) → null, or {part} ({source, why}), plus the walk's entry for a doc of a bounded source.
 function collect(cfg, deny, onError) {
   const stats = { denied: {}, bounds: [], files: {} };
+  const unbounded = depthLifted(cfg);
   const entries = walk.walkSources(cfg, deny, stats);
-  const keepRoots = [];
-  const keepPrefixes = [];
+  const bounded = new Set(stats.bounds.map((b) => b.source));
+  const partial = [];
   for (const src of cfg.sources || []) {
-    if (src.kind === 'dir' && !lstatQuiet(src.root)) keepRoots.push(src.root);
+    if (src.kind === 'dir') {
+      if (!lstatQuiet(src.root)) partial.push({ source: src.name, why: 'its root is missing', root: src.root });
+      else if (bounded.has(src.name)) {
+        partial.push({ source: src.name, why: 'its walk stopped at a bound', root: src.root, bound: true });
+      }
+    }
     if (src.kind !== 'git') continue;
     try {
       for (const e of git.gitEntries(src, deny, stats)) entries.push(e);
     } catch (e) {
       onError(`git source "${src.name}"`, e);
-      keepPrefixes.push(`${src.repo}@${src.ref || 'HEAD'}:`);
+      partial.push({ source: src.name, why: 'its git listing failed', prefix: `${src.repo}@${src.ref || 'HEAD'}:` });
     }
   }
+  // A missing root nested in a bounded one decides for its docs: their files cannot be checked now.
+  partial.sort((a, b) => (a.bound ? 1 : 0) - (b.bound ? 1 : 0));
   const keep = (doc) => {
-    if (doc.kind === 'git') return keepPrefixes.some((p) => doc.path.startsWith(p));
-    return keepRoots.some((r) => config.isUnder(doc.path, r));
+    for (const part of partial) {
+      if (part.prefix) {
+        if (doc.kind !== 'git' || !doc.path.startsWith(part.prefix)) continue;
+        const rel = doc.relpath || '';
+        return deny.check(path.join(doc.repo || '', rel), rel, false) ? null : { part };
+      }
+      if (doc.kind === 'git' || !config.isUnder(doc.path, part.root)) continue;
+      const rel = path.relative(part.root, doc.path).split(path.sep).join('/');
+      if (deny.check(doc.path, rel, false)) return null;
+      if (!part.bound) return { part };
+      const entry = walk.resolveFile(unbounded, doc.path, deny);
+      if (entry) return { part, entry };
+      return statUnknown(doc.path) ? { part } : null;
+    }
+    return null;
   };
-  return { entries, stats, keep };
+  return { entries, stats, keep, partial };
 }
 
 function ruleMatches(cfg, entries) {
@@ -685,12 +800,19 @@ function runGit(ctx, run, counts, onFile) {
   }
 }
 
-function indexEntries(ctx, opts, removeUnseen) {
-  const { entries: all, stats, keep } = collect(ctx.cfg, ctx.deny, (where, e) => noteError(ctx, where, e));
-  // A bound hit is logged even by a quiet background pass (section 5.2); it is not an error of the pass.
+// A bound hit is logged even by a quiet background pass (section 5.2); it is not an error of the pass.
+function logBounds(cfg, stats) {
   for (const b of stats.bounds) {
-    log.error(ctx.cfg.xcueHome, 'index-bound', `source "${b.source}" stopped at the ${b.kind} limit (${b.at})`);
+    log.error(cfg.xcueHome, 'index-bound', walk.boundText(b));
   }
+}
+
+// walked: a collect() made already; extra: entries to index besides the walk's (a --full keeping docs a bound hid).
+function indexEntries(ctx, opts, removeUnseen, walked, extra) {
+  const w = walked || collect(ctx.cfg, ctx.deny, (where, e) => noteError(ctx, where, e));
+  const { entries: seenEntries, stats, keep } = w;
+  const all = extra && extra.length ? seenEntries.concat(extra) : seenEntries;
+  logBounds(ctx.cfg, stats);
   const limit = Number.isInteger(opts.limitFiles) && opts.limitFiles > 0 ? opts.limitFiles : 0;
   const entries = limit ? all.slice(0, limit) : all;
   ctx.entries = new Map(all.map((e) => [e.abs, e]));
@@ -781,31 +903,45 @@ function changedPass(cfg, opts, say) {
   }
 }
 
-// Build xcue.db.new and swap it in, so a search never sees a half-built index. A build that stops in the middle
-// leaves a .new without built_at, which the next pass deletes instead of swapping in.
-function fullPass(cfg, opts, say) {
-  const file = newPath(cfg.indexDir);
-  const db = store.openBuild(file);
-  let res;
+// The docs of the old index a rebuild would drop although a changed pass keeps them (see collect): {extra, lost}.
+// Those of a bounded source are read again into the new index (extra); the others cannot be read now (lost: source
+// name → {why, n}). An old index that cannot be read has nothing to keep.
+function unseenKept(cfg, walked) {
+  const extra = [];
+  const lost = new Map();
+  if (!walked.partial.length) return { extra, lost };
+  let docs = [];
   try {
-    const ctx = makeCtx(db, cfg, { say });
-    const run = indexEntries(ctx, opts, false);
-    store.refreshDf(db);
-    writePassMeta(db, run.passStats);
-    store.setMeta(db, 'built_at', nowIso());
-    res = result(ctx, run, { pending: 0, dfRefreshed: true });
-  } catch (e) {
-    try { db.close(); } catch { /* the error below matters */ }
-    for (const s of ['', '-journal', '-wal', '-shm']) unlinkQuiet(file + s);
-    throw e;
+    const old = store.openRead(store.dbPath(cfg));
+    if (old) {
+      try { docs = old.prepare('SELECT path, kind, repo, relpath FROM doc').all(); } finally { old.close(); }
+    }
+  } catch {
+    docs = [];
   }
-  db.close();
-  res.swapped = store.swapIn(cfg.indexDir);
-  if (!res.swapped) {
-    say('xcue index: the new index could not be swapped in; it is kept and swapped in at the next pass');
-    return res;
+  const seenPaths = new Set(walked.entries.map((e) => e.abs));
+  for (const d of docs) {
+    if (seenPaths.has(d.path)) continue;
+    const k = walked.keep(d);
+    if (!k) continue;
+    if (k.entry) {
+      if (!seenPaths.has(k.entry.abs)) extra.push(k.entry);
+      seenPaths.add(k.entry.abs);
+      continue;
+    }
+    const v = lost.get(k.part.source) || { why: k.part.why, n: 0 };
+    v.n++;
+    lost.set(k.part.source, v);
   }
-  // Edits made during the build went to the pending file.
+  return { extra, lost };
+}
+
+function removeBuild(file) {
+  for (const s of ['', '-journal', '-wal', '-shm']) unlinkQuiet(file + s);
+}
+
+// Edits made while xcue.db.new existed went to the pending file; they go into the live index now.
+function drainLive(cfg, say, res) {
   const live = store.openWrite(store.dbPath(cfg));
   try {
     const ctx = makeCtx(live, cfg, { say });
@@ -814,6 +950,56 @@ function fullPass(cfg, opts, say) {
   } finally {
     live.close();
   }
+}
+
+// Build xcue.db.new and swap it in, so a search never sees a half-built index. A build that stops in the middle
+// leaves a .new without built_at, which the next pass deletes instead of swapping in. When the walk could not see
+// docs the old index holds and cannot read them again (a missing root, a failed git listing), nothing is built and
+// the old index is kept: a changed pass keeps those docs, and a rebuild must not drop them either.
+function fullPass(cfg, opts, say) {
+  const file = newPath(cfg.indexDir);
+  const db = store.openBuild(file);
+  let res;
+  try {
+    const ctx = makeCtx(db, cfg, { say });
+    // The walk runs while xcue.db.new exists, so an edit made meanwhile goes to the pending file (see building()).
+    const walked = collect(cfg, ctx.deny, (where, e) => noteError(ctx, where, e));
+    const kept = unseenKept(cfg, walked);
+    if (kept.lost.size) {
+      logBounds(cfg, walked.stats);
+      for (const [source, v] of kept.lost) {
+        noteError(ctx, '--full', `source "${source}": ${v.why}, and the index holds ${v.n} of its docs, which a `
+          + 'rebuild would drop; the old index is kept. Run xcue index, or run --full once the source is back or '
+          + 'removed from the config');
+      }
+      res = emptyResult({
+        errors: ctx.errors, denied: walked.stats.denied, bounds: walked.stats.bounds, pending: 0, dfRefreshed: false,
+        swapped: false, refused: 'incomplete-walk',
+      });
+    } else {
+      const run = indexEntries(ctx, opts, false, walked, kept.extra);
+      store.refreshDf(db);
+      writePassMeta(db, run.passStats);
+      store.setMeta(db, 'built_at', nowIso());
+      res = result(ctx, run, { pending: 0, dfRefreshed: true });
+    }
+  } catch (e) {
+    try { db.close(); } catch { /* the error below matters */ }
+    removeBuild(file);
+    throw e;
+  }
+  db.close();
+  if (res.refused) {
+    removeBuild(file);
+    drainLive(cfg, say, res);
+    return res;
+  }
+  res.swapped = store.swapIn(cfg.indexDir);
+  if (!res.swapped) {
+    say('xcue index: the new index could not be swapped in; it is kept and swapped in at the next pass');
+    return res;
+  }
+  drainLive(cfg, say, res);
   return res;
 }
 
@@ -836,7 +1022,7 @@ function swapLeftover(indexDir, say) {
   const file = newPath(indexDir);
   if (!fs.existsSync(file)) return false;
   if (!buildComplete(file)) {
-    for (const s of ['', '-journal', '-wal', '-shm']) unlinkQuiet(file + s);
+    removeBuild(file);
     say('xcue index: removed an unfinished xcue.db.new');
     return false;
   }
@@ -856,6 +1042,10 @@ function runPass(cfg, opts = {}) {
   const t0 = Date.now();
   const indexDir = cfg.indexDir;
   const say = !opts.quiet && typeof opts.log === 'function' ? opts.log : () => {};
+  // A rebuild of only some files would swap in an index without the others (section 5.8 step 5 keeps them).
+  if (opts.full && Number.isInteger(opts.limitFiles) && opts.limitFiles > 0) {
+    throw new Error('--full and --limit-files cannot be combined: a rebuild of some files would drop the others');
+  }
   fs.mkdirSync(indexDir, { recursive: true });
   if (!acquireLock(indexDir)) return emptyResult({ skipped: 'locked', ms: Date.now() - t0 });
   try {
@@ -866,6 +1056,10 @@ function runPass(cfg, opts = {}) {
     fs.writeFileSync(path.join(indexDir, LAST_FILE), nowIso() + '\n');
     res.ms = Date.now() - t0;
     return res;
+  } catch (e) {
+    // A background pass prints nowhere (its stdio is ignored): a pass that fails as a whole leaves a line in xcue.log.
+    log.error(cfg.xcueHome, 'index', e);
+    throw e;
   } finally {
     releaseLock(indexDir);
   }

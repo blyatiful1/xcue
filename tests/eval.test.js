@@ -212,13 +212,17 @@ function line(obj) {
   return JSON.stringify(obj);
 }
 
-function user(content, extra = {}) {
+function userRow(content, extra = {}) {
   return line({ type: 'user', sessionId: 's1', cwd: '/nowhere', message: { role: 'user', content }, ...extra });
 }
+
+const user = userRow;
 
 test('runPrompts: typed prompts from a transcript, kinds, seen-set and epochs', (t) => {
   const e = setup(t);
   corpus(e);
+  // In scope: out of every scope the hook stops at once (D9), which the test below covers.
+  const user = (content, extra = {}) => userRow(content, { cwd: e.base, ...extra });
   const transcript = [
     user('tell me about okapi weighting please'),
     line({ type: 'assistant', sessionId: 's1', message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } }),
@@ -253,7 +257,7 @@ test('runPrompts: typed prompts from a transcript, kinds, seen-set and epochs', 
   assert.equal(rep.latencyMs.n, 5);
   assert.ok(rep.latencyMs.p95 >= rep.latencyMs.p50);
   assert.deepEqual(rep.hookProcessMs, { skipped: 'disabled' });
-  assert.deepEqual(rep.scope, { in: 0, out: 5, unknown: 0 });
+  assert.deepEqual(rep.scope, { in: 5, out: 0, unknown: 0 });
   assert.equal(rep.warnings.length, 1);
   // Never prompt text in the report.
   const json = JSON.stringify(rep) + evl.format(rep);

@@ -3,7 +3,8 @@
 
 const { DEFAULTS } = require('./config');
 
-// Resolves to the hook input object; {} for empty input or a terminal. Rejects on invalid JSON.
+// Resolves to the hook input object; {} for empty input or a terminal. Rejects on invalid JSON with an error that
+// quotes none of the input.
 function readInput(stream = process.stdin) {
   return new Promise((resolve, reject) => {
     if (stream.isTTY) { resolve({}); return; }
@@ -13,12 +14,15 @@ function readInput(stream = process.stdin) {
     stream.on('end', () => {
       const text = Buffer.concat(chunks).toString('utf8').replace(/^﻿/, '').trim();
       if (!text) { resolve({}); return; }
+      let v;
       try {
-        const v = JSON.parse(text);
-        resolve(v && typeof v === 'object' && !Array.isArray(v) ? v : {});
-      } catch (e) {
-        reject(e);
+        v = JSON.parse(text);
+      } catch {
+        // V8's message quotes the input, and the input is the prompt: the error that gets logged carries no text.
+        reject(new Error(`hook input is not valid JSON (${String(Buffer.byteLength(text, 'utf8'))} bytes)`));
+        return;
       }
+      resolve(v && typeof v === 'object' && !Array.isArray(v) ? v : {});
     });
   });
 }

@@ -321,7 +321,9 @@ test('a compact SessionStart names the docs read before that changed since, and 
     session_id: SESSION, transcript_path: fx.transcript, cwd: fx.proj, hook_event_name: 'SessionStart', source: 'compact',
   });
   const text = fs.readFileSync(fx.skill, 'utf8');
-  const first = text.slice(0, 20000 - 200).split('\n').length;
+  // The kept copy is 'Base directory for this skill: <dir>\n\n' and the file, cut at 19,900 characters.
+  const header = `Base directory for this skill: ${path.dirname(fx.skill)}\n\n`;
+  const first = text.slice(0, 20000 - 100 - header.length - 200).split('\n').length;
   const last = text.split('\n').length - 1;
   assert.equal(line, `${CHANGED}notes/FACTS-RUNTIME.md · .claude/skills/ops/SKILL.md:${first}-${last} (cut from your copy)`);
 
