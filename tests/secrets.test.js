@@ -1,0 +1,191 @@
+'use strict';
+process.env.TZ = 'UTC';
+
+const { test, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const secrets = require('../scripts/lib/secrets');
+const { maskEmails } = require('../scripts/lib/mask');
+
+let home;
+let savedHome;
+
+beforeEach(() => {
+  savedHome = process.env.XCUE_HOME;
+  home = fs.mkdtempSync(path.join(os.tmpdir(), 'xcue-'));
+  process.env.XCUE_HOME = home;
+  fs.mkdirSync(path.join(home, 'index'));
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ indexDir: path.join(home, 'index') }));
+});
+
+afterEach(() => {
+  if (savedHome === undefined) delete process.env.XCUE_HOME; else process.env.XCUE_HOME = savedHome;
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+// Key-shaped values are built at run time, so the repository never holds a string that looks like a real key.
+const r = (s, n) => s.repeat(n);
+const KEYS = {
+  'private-key': '-----' + 'BEGIN RSA PRIVATE' + ' KEY-----',
+  'github-pat': 'gh' + 'p_' + r('aB3', 12),
+  'github-fine-pat': 'github' + '_pat_' + r('aB3_', 16),
+  'anthropic-key': 'sk-' + 'ant-' + 'api03-' + r('Ab9_-', 6),
+  'openai-key': 'sk-' + r('Ab9', 10),
+  'aws-access-key': 'AK' + 'IA' + r('A1B2', 4),
+  'slack-token': 'xo' + 'xb-' + r('12-ab', 4),
+  'client-secret': 'client' + '_secret: "' + r('Zx9-', 4) + '"',
+  'jwt': 'ey' + 'J' + r('hbGciOiJ', 4) + '.' + 'eyJzdWIi',
+  'google-oauth-secret': 'GOC' + 'SPX-' + r('aB3_-', 5),
+  'google-api-key': 'AI' + 'za' + r('Sy0_-', 7),
+};
+
+test('every built-in pattern catches a key-shaped value', () => {
+  const names = secrets.PATTERNS.map(([n]) => n);
+  assert.deepEqual(Object.keys(KEYS).sort(), names.slice().sort());
+  for (const [name, value] of Object.entries(KEYS)) {
+    const hit = secrets.scan('config line: ' + value + ' end', secrets.PATTERNS);
+    assert.ok(hit, name);
+    assert.equal(hit.pattern, name);
+  }
+});
+
+test('a hit holds the pattern name and position, never the value', () => {
+  const text = 'abc ' + KEYS['github-pat'];
+  const hit = secrets.scan(text);
+  assert.deepEqual(Object.keys(hit).sort(), ['index', 'pattern']);
+  assert.equal(hit.index, 4);
+  assert.ok(!JSON.stringify(hit).includes('aB3'));
+});
+
+test('prose that only names a key format stays findable', () => {
+  const prose = [
+    'Anthropic keys start with sk-ant- and are long.',
+    'use ghp_ tokens for the CI bot',
+    'AWS keys begin with AKIA; rotate them yearly.',
+    'Slack tokens look like xoxb- followed by digits.',
+    'Set client_secret in the vault, never here.',
+    'client_secret: see vault',
+    'A JWT starts with eyJ and has three parts.',
+    'Google OAuth secrets start with GOCSPX- too.',
+    'API keys for Maps start with AIza.',
+    'github_pat_ is the fine-grained prefix',
+    'An sk- key is an OpenAI key.',
+    'The header reads BEGIN PRIVATE KEY in a PEM file.',
+  ];
+  for (const p of prose) assert.equal(secrets.scan(p), null, p);
+});
+
+test('a token boundary is required before the prefix', () => {
+  assert.equal(secrets.scan('risk-assessmentframeworkoverview2026'), null);
+  assert.equal(secrets.scan('the task-abcdefghijklmnopqrstuvwxyz plan'), null);
+  assert.equal(secrets.scan('MYAKIA' + r('A1B2', 4)), null);
+  assert.equal(secrets.scan('x' + KEYS['github-pat']), null);
+  assert.equal(secrets.scan('_' + KEYS['google-api-key']), null);
+  // A boundary character before the prefix keeps the hit.
+  assert.ok(secrets.scan('key=' + KEYS['openai-key']));
+  assert.ok(secrets.scan('(' + KEYS['aws-access-key'] + ')'));
+});
+
+test('content one character short of the key shape is not a hit', () => {
+  const short = [
+    'gh' + 'p_' + r('a', 35),
+    'sk-' + 'ant-' + r('a', 19),
+    'sk-' + r('a', 19),
+    'AK' + 'IA' + r('A', 15),
+    'xo' + 'xp-' + r('1', 9),
+    'client' + '_secret=' + r('a', 7),
+    'ey' + 'J' + r('a', 19) + '.',
+    'GOC' + 'SPX-' + r('a', 19),
+    'AI' + 'za' + r('a', 34),
+    'github' + '_pat_' + r('a', 59),
+  ];
+  for (const s of short) assert.equal(secrets.scan(s + ' '), null, s);
+  assert.equal(secrets.scan('ey' + 'J' + r('a', 40)), null, 'a JWT needs the dot');
+});
+
+test('compile adds user patterns; a bad pattern is skipped', () => {
+  const pats = secrets.compile(['INTERNAL-[0-9]{6}', '(unclosed']);
+  assert.equal(pats.length, secrets.PATTERNS.length + 1);
+  const hit = secrets.scan('ticket INTERNAL-123456', pats);
+  assert.equal(hit.pattern, 'extra-1');
+  assert.equal(secrets.scan('ticket INTERNAL-123456', secrets.PATTERNS), null);
+});
+
+test('scanAll finds every hit, scan the first', () => {
+  const text = KEYS['openai-key'] + ' and ' + KEYS['aws-access-key'] + ' and ' + KEYS['openai-key'];
+  const all = secrets.scanAll(text);
+  assert.deepEqual(all.map((h) => h.pattern).sort(), ['aws-access-key', 'openai-key', 'openai-key']);
+  assert.equal(secrets.scanAll('', secrets.PATTERNS).length, 0);
+  assert.equal(secrets.scan(''), null);
+});
+
+// ---- linear time on adversarial input ----
+
+const MB = 1 << 20;
+const fill = (unit, n = MB) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+
+function adversarial() {
+  const prefixes = ['-----BEGIN ', 'ghp_', 'github_pat_', 'sk-ant-', 'sk-', 'AKIA', 'xoxb-', 'client_secret', 'eyJ',
+    'GOCSPX-', 'AIza', 'client_secret="'];
+  const inputs = {
+    'letters': fill('a'),
+    'class run': fill('aZ9_-'),
+    'upper and spaces': fill('A '),
+    'private key header without end': '-----BEGIN ' + fill('A', MB - 11),
+    'jwt without dot': 'eyJ' + fill('a', MB - 3),
+    'client secret run': 'client_secret' + fill(' ', MB / 2) + fill('a', MB / 2),
+  };
+  for (const p of prefixes) {
+    inputs['prefix repeated: ' + p] = fill(p);
+    inputs['prefix spaced: ' + p] = fill(p + ' ');
+    // Near misses: the prefix plus key-shaped content one character short, again and again.
+    inputs['near miss: ' + p] = fill(' ' + p + 'a'.repeat(18) + ' ');
+    inputs['near miss upper: ' + p] = fill(' ' + p + 'A'.repeat(15) + '!');
+  }
+  return inputs;
+}
+
+function bestMs(fn, runs = 3) {
+  let best = Infinity;
+  for (let i = 0; i < runs; i++) {
+    const t0 = process.hrtime.bigint();
+    fn();
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    if (ms < best) best = ms;
+  }
+  return best;
+}
+
+test('every pattern runs within 50 ms on 1 MB adversarial inputs', () => {
+  const inputs = adversarial();
+  for (const [label, text] of Object.entries(inputs)) {
+    assert.ok(text.length >= MB - 16, label);
+    for (const [name, re] of secrets.PATTERNS) {
+      const ms = bestMs(() => secrets.scanAll(text, [[name, re]]));
+      assert.ok(ms < 50, `${name} on "${label}": ${ms.toFixed(1)} ms`);
+    }
+  }
+});
+
+test('maskEmails runs within 50 ms on 1 MB adversarial inputs', () => {
+  const inputs = {
+    'letters': fill('a'),
+    'at signs': fill('@'),
+    'local then at': fill('a@'),
+    'dots and at': fill('a.@'),
+    'long local runs': fill('a'.repeat(300) + '@'),
+    'long domains without tld': fill('x@' + 'b'.repeat(300) + ' '),
+    'dotted domain': 'x@' + fill('a.', MB - 2),
+    'domain digits after dot': fill('x@y.1'),
+    'near miss one letter tld': fill('ab@cd.e '),
+    'many real addresses': fill('ab@cd.ef '),
+    'mixed': fill('a%b+c@d-e.f.gh.@.'),
+  };
+  for (const [label, text] of Object.entries(inputs)) {
+    const ms = bestMs(() => maskEmails(text));
+    assert.ok(ms < 50, `maskEmails on "${label}": ${ms.toFixed(1)} ms`);
+  }
+});

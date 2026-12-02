@@ -5,21 +5,81 @@ function splitLines(text) {
   return String(text).replace(/\r/g, '').split('\n');
 }
 
-const BLANK = /^\s*$/;
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
-const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/;
-const TABLE = /^\s{0,3}\|/;
-const LIST_ITEM = /^\s*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/;
-
-function headingTitle(raw) {
-  return String(raw || '').replace(/[ \t]+#+$/, '').trim();
+// A file's bytes as Claude Code's Read decodes them: a UTF-16LE BOM (FF FE) means UTF-16LE, anything else UTF-8.
+// A leading BOM is dropped. Line numbers then match what Read shows.
+function decodeText(buf) {
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.toString('utf16le', 2);
+  const s = buf.toString('utf8');
+  return s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
 }
 
+// Every pattern here runs in time linear in the line, so a long run of spaces cannot stall indexing or a hook.
+const BLANK = /^\s*$/;
+// A backtick fence's info string may not hold a backtick (CommonMark), so "```npm ci``` text" is inline code.
+const FENCE = /^ {0,3}(`{3,}(?![^`]*`)|~{3,})/;
+// The title (group 2) keeps its spaces and closing #s; headingTitle() trims them.
+const HEADING = /^ {0,3}(#{1,6})(?:[ \t](.*))?$/;
+const TABLE = /^\s{0,3}\|/;
+const LIST_ITEM = /^\s*(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/;
+// A heading title kept in a trail is cut here, so a huge heading line is not copied into every chunk under it.
+const TITLE_MAX = 200;
+
+const isSpaceOrTab = (ch) => ch === ' ' || ch === '\t';
+
+// A heading's text without its closing run of #s (which needs a space or tab before it), trimmed and cut.
+function headingTitle(raw) {
+  const s = String(raw || '');
+  let a = 0;
+  let b = s.length;
+  while (b > a && isSpaceOrTab(s[b - 1])) b--;
+  while (a < b && isSpaceOrTab(s[a])) a++;
+  let e = b;
+  while (e > a && s[e - 1] === '#') e--;
+  if (e < b && e > a && isSpaceOrTab(s[e - 1])) b = e;
+  let t = s.slice(a, b).trim();
+  if (t.length > TITLE_MAX) {
+    const c = t.charCodeAt(TITLE_MAX - 1);
+    t = t.slice(0, c >= 0xd800 && c <= 0xdbff ? TITLE_MAX - 1 : TITLE_MAX).trimEnd();
+  }
+  return t;
+}
+
+const FM_KEY = /^([A-Za-z_][\w-]*)\s*:([\s\S]*)$/;
+const FM_ITEM = /^[ \t]*-(?:[ \t]|$)/;
+const FM_NULL = new Set(['null', 'Null', 'NULL', '~', '[]', '{}']);
+
+// A front-matter value: a quoted value is taken inside its quotes; otherwise a " #" comment is dropped and the YAML
+// null forms (null, ~, an empty list or map) read as ''.
+function fmValue(raw) {
+  const v = raw.trim();
+  if (v[0] === '"' || v[0] === "'") {
+    const k = v.indexOf(v[0], 1);
+    if (k > 0) return v.slice(1, k);
+  }
+  if (v[0] === '#') return '';
+  const c = v.search(/[ \t]#/);
+  const s = c >= 0 ? v.slice(0, c).trim() : v;
+  return FM_NULL.has(s) ? '' : s.replace(/^["']|["']$/g, '');
+}
+
+// Top-level "key: value" lines. A key with no value takes the first item of a block list under it ("- path").
 function parseFrontMatter(lines) {
   const fm = {};
+  let listKey = null;
   for (const line of lines) {
-    const m = /^([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$/.exec(line);
-    if (m) fm[m[1].toLowerCase()] = m[2].replace(/^["']|["']$/g, '');
+    if (listKey !== null) {
+      const li = FM_ITEM.exec(line);
+      if (li) {
+        if (fm[listKey] === '') fm[listKey] = fmValue(line.slice(li[0].length));
+        continue;
+      }
+      listKey = null;
+    }
+    const m = FM_KEY.exec(line);
+    if (!m) continue;
+    const key = m[1].toLowerCase();
+    fm[key] = fmValue(m[2]);
+    listKey = fm[key] === '' ? key : null;
   }
   return fm;
 }
@@ -132,8 +192,12 @@ function splitText(text, chars) {
   return out;
 }
 
+// A GFM delimiter row: every cell is hyphens (one or more) with an optional colon at either end.
 function isTableSeparator(line) {
-  return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line);
+  let s = String(line).trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').every((cell) => /^:?-+:?$/.test(cell.trim()));
 }
 
 // Split a block longer than `chars`: multi-line blocks by lines (table header repeated), single lines by sentences.
@@ -224,11 +288,12 @@ function chunkMarkdown(text, opts, extra = {}) {
   const lines = Array.isArray(text) ? text : splitLines(text);
   const { blocks, front } = parseBlocks(lines, extra);
   const pieces = [];
-  for (const b of blocks) for (const p of splitBlock(b, opts.chars)) pieces.push(p);
+  // A long fenced block split by lines can leave a piece of only blank lines; it would be a pointer to nothing.
+  for (const b of blocks) for (const p of splitBlock(b, opts.chars)) if (!BLANK.test(p.text)) pieces.push(p);
   return { chunks: pack(pieces, opts), front };
 }
 
 module.exports = {
-  splitLines, parseBlocks, splitText, splitBlock, pack, chunkMarkdown, parseFrontMatter, isSuperseded,
-  headingTitle, isTableSeparator, FENCE, HEADING, fenceEnd,
+  splitLines, decodeText, parseBlocks, splitText, splitBlock, pack, chunkMarkdown, parseFrontMatter, isSuperseded,
+  headingTitle, isTableSeparator, FENCE, HEADING, fenceEnd, TITLE_MAX,
 };

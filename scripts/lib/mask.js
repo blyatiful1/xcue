@@ -2,11 +2,23 @@
 // E-mail (and optional phone) masking (section 5.6). The e-mail scan is written by hand so that it stays linear:
 // the regex [A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,} backtracks quadratically on long runs without "@".
 
-const LOCAL = /[A-Za-z0-9._%+-]/;
-const DOMAIN = /[A-Za-z0-9.-]/;
-const ALPHA = /[A-Za-z]/;
+// Character classes as lookup tables over char codes: regex tests per character were too slow for 1 MB inputs.
+function table(chars) {
+  const t = new Uint8Array(128);
+  for (const c of chars) t[c.charCodeAt(0)] = 1;
+  return t;
+}
+const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const LOCAL = table(ALNUM + '._%+-');
+const DOMAIN = table(ALNUM + '.-');
+const ALPHA = table(ALNUM.slice(0, 52));
 const MAX_LOCAL = 256;
 const MAX_DOMAIN = 255;
+
+const is = (t, text, i) => {
+  const c = text.charCodeAt(i);
+  return c < 128 && t[c] === 1;
+};
 
 function emailSpans(text) {
   const spans = [];
@@ -17,16 +29,16 @@ function emailSpans(text) {
     if (at < 0) break;
     from = at + 1;
     let s = at;
-    while (s > lastEnd && at - s < MAX_LOCAL && LOCAL.test(text[s - 1])) s--;
+    while (s > lastEnd && at - s < MAX_LOCAL && is(LOCAL, text, s - 1)) s--;
     if (s === at) continue;
     let e = at + 1;
-    while (e < text.length && e - at <= MAX_DOMAIN && DOMAIN.test(text[e])) e++;
+    while (e < text.length && e - at <= MAX_DOMAIN && is(DOMAIN, text, e)) e++;
     // The domain must end in "." plus 2 or more letters; take the last such dot (regex backtracking semantics).
     let end = -1;
     for (let j = e - 3; j > at + 1; j--) {
-      if (text[j] === '.' && ALPHA.test(text[j + 1]) && ALPHA.test(text[j + 2])) {
+      if (text.charCodeAt(j) === 46 && is(ALPHA, text, j + 1) && is(ALPHA, text, j + 2)) {
         let k = j + 1;
-        while (k < e && ALPHA.test(text[k])) k++;
+        while (k < e && is(ALPHA, text, k)) k++;
         end = k;
         break;
       }
@@ -43,17 +55,18 @@ function maskEmails(text) {
   if (!text || text.indexOf('@') < 0) return text;
   const spans = emailSpans(text);
   if (spans.length === 0) return text;
-  let out = '';
+  const parts = [];
   let pos = 0;
   for (const [s, e] of spans) {
-    out += text.slice(pos, s) + '[email]';
+    parts.push(text.slice(pos, s), '[email]');
     pos = e;
   }
-  return out + text.slice(pos);
+  parts.push(text.slice(pos));
+  return parts.join('');
 }
 
 // Strict phone pattern: a leading "+" and 8 to 15 digits, with optional single spaces or hyphens between digits.
-const PHONE = /(?<![\w+])\+\d(?:[ -]?\d){7,14}(?![\d])/g;
+const PHONE = /(?<![\w+])\+\d(?:[ -]?\d){7,14}(?![ -]?\d)/g;
 
 function maskPhones(text) {
   if (!text || text.indexOf('+') < 0) return text;

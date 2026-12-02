@@ -22,11 +22,16 @@ function pad(n) {
 function valid(y, m, d, hh, mm) {
   if (m < 1 || m > 12 || d < 1 || d > 31) return false;
   if (hh !== undefined && (hh > 23 || mm > 59)) return false;
-  if (y !== null) {
-    const dt = new Date(y, m - 1, d);
-    if (dt.getMonth() !== m - 1) return false;
-  }
-  return true;
+  // A year-less date must exist in a leap year (2000), so "29 Feb" passes and "30 Feb" does not.
+  const dt = new Date(y !== null ? y : 2000, m - 1, d);
+  return dt.getMonth() === m - 1;
+}
+
+// {hh, mm} of a valid date; a bad time ("25:00") keeps the day without a time. null for a bad date.
+function time(y, m, d, hs, ms) {
+  if (!valid(y, m, d)) return null;
+  if (hs === undefined || !valid(y, m, d, +hs, +ms)) return { hh: undefined, mm: undefined };
+  return { hh: +hs, mm: +ms };
 }
 
 // Every date in a text, in order: { y (null when year-less), m, d, hh, mm, index, iso }.
@@ -37,17 +42,15 @@ function findDates(text) {
   let m;
   while ((m = ISO.exec(text)) !== null) {
     const y = +m[1], mo = +m[2], d = +m[3];
-    const hh = m[4] !== undefined ? +m[4] : undefined;
-    const mm = m[5] !== undefined ? +m[5] : undefined;
-    if (valid(y, mo, d, hh, mm)) out.push({ y, m: mo, d, hh, mm, index: m.index, iso: true });
+    const t = time(y, mo, d, m[4], m[5]);
+    if (t) out.push({ y, m: mo, d, ...t, index: m.index, iso: true });
   }
   DMY.lastIndex = 0;
   while ((m = DMY.exec(text)) !== null) {
     const d = +m[1], mo = MONTHS[m[2].toLowerCase()];
     const y = m[3] !== undefined ? +m[3] : null;
-    const hh = m[4] !== undefined ? +m[4] : undefined;
-    const mm = m[5] !== undefined ? +m[5] : undefined;
-    if (valid(y, mo, d, hh, mm)) out.push({ y, m: mo, d, hh, mm, index: m.index, iso: false });
+    const t = time(y, mo, d, m[4], m[5]);
+    if (t) out.push({ y, m: mo, d, ...t, index: m.index, iso: false });
   }
   out.sort((a, b) => a.index - b.index);
   return out;

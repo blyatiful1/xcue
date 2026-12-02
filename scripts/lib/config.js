@@ -57,8 +57,11 @@ function expandHome(p) {
   return p;
 }
 
+// A drive-letter or UNC path is absolute on every platform, so a Windows config normalises the same anywhere.
 function resolvePath(p) {
-  return path.resolve(expandHome(p));
+  const e = expandHome(p);
+  if (/^[A-Za-z]:[\\/]/.test(e) || /^\\\\[^\\]/.test(e)) return path.win32.resolve(e);
+  return path.resolve(e);
 }
 
 function xcueHome() {
@@ -86,13 +89,77 @@ function arr(v) {
   return Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x !== '') : [];
 }
 
-// Normalise a raw config object. Returns { ...cfg, errors: [] }; errors are reported by doctor.
+// A drive-letter or UNC path counts as absolute on every platform, as in resolvePath.
+function isAbsolute(p) {
+  return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]/.test(p) || path.isAbsolute(p);
+}
+
+// A configured path, "~" expanded and resolved, or null when it is not a string or not absolute: a relative path would
+// resolve against the folder each hook or command happens to run in, and name another folder every time.
+function absolutePath(v) {
+  if (typeof v !== 'string' || v === '') return null;
+  const e = expandHome(v);
+  return isAbsolute(e) ? resolvePath(e) : null;
+}
+
+const NOT_ABSOLUTE = 'must be an absolute path or start with ~';
+
+function absolutePaths(list, key, errors) {
+  const out = [];
+  for (const p of arr(list)) {
+    const a = absolutePath(p);
+    if (a) out.push(a);
+    else errors.push(`${key}: "${p}" ${NOT_ABSOLUTE}`);
+  }
+  return out;
+}
+
+// Typed options other than hook numbers, chunk sizes and paths: a value of the wrong type is an error and the default
+// is used, so a typo neither stops xcue nor changes what it does in silence.
+const BOOLEANS = [['deny', 'useDefaults'], ['mask', 'email'], ['mask', 'phone'], ['hook', 'typo'], ['hook', 'ab'],
+  ['compact', 'changedSinceRead'], ['compact', 'skillCut']];
+const WHOLE = [['limits', 'maxFilesPerSource', 1], ['limits', 'maxDepth', 0], ['compact', 'maxPaths', 0]];
+
+function checkTypes(cfg, errors) {
+  for (const [sec, k] of BOOLEANS) {
+    if (typeof cfg[sec][k] === 'boolean') continue;
+    errors.push(`${sec}.${k} must be true or false`);
+    cfg[sec][k] = DEFAULTS[sec][k];
+  }
+  for (const [sec, k, min] of WHOLE) {
+    if (Number.isInteger(cfg[sec][k]) && cfg[sec][k] >= min) continue;
+    errors.push(`${sec}.${k} must be a ${min ? 'positive' : 'non-negative'} whole number`);
+    cfg[sec][k] = DEFAULTS[sec][k];
+  }
+  if (!(typeof cfg.compact.skillCutChars === 'number' && cfg.compact.skillCutChars >= 0)) {
+    errors.push('compact.skillCutChars must be a non-negative number');
+    cfg.compact.skillCutChars = DEFAULTS.compact.skillCutChars;
+  }
+  if (cfg.hook.notifications !== 'off' && cfg.hook.notifications !== 'on') {
+    errors.push('hook.notifications must be "off" or "on"');
+    cfg.hook.notifications = DEFAULTS.hook.notifications;
+  }
+}
+
+// Normalise a raw config object. Returns { ...cfg, errors: [], warnings: [] }; doctor reports both, and only errors
+// fail it. A warning is a setting that has no effect.
 function normalize(raw, home) {
   const errors = [];
-  const cfg = merge(DEFAULTS, raw || {});
+  const warnings = [];
+  if (raw !== undefined && raw !== null && !isPlainObject(raw)) errors.push('the config must be a JSON object');
+  const input = isPlainObject(raw) ? raw : {};
+  // A section of the wrong type is replaced by its default.
+  for (const [k, v] of Object.entries(DEFAULTS)) {
+    if (input[k] === undefined || input[k] === null) continue;
+    if (Array.isArray(v) && !Array.isArray(input[k])) errors.push(`${k} must be a list`);
+    else if (isPlainObject(v) && !isPlainObject(input[k])) errors.push(`${k} must be an object`);
+  }
+  const cfg = merge(DEFAULTS, input);
   cfg.xcueHome = home || xcueHome();
-  cfg.indexDir = resolvePath(cfg.indexDir || DEFAULTS.indexDir);
-  cfg.scopes = arr(cfg.scopes).map(resolvePath);
+  const indexDir = cfg.indexDir ? absolutePath(cfg.indexDir) : null;
+  if (cfg.indexDir && !indexDir) errors.push(`indexDir ${NOT_ABSOLUTE}`);
+  cfg.indexDir = indexDir || resolvePath(DEFAULTS.indexDir);
+  cfg.scopes = absolutePaths(cfg.scopes, 'scopes', errors);
   cfg.include = arr(cfg.include);
   if (cfg.include.length === 0) cfg.include = ['*.md'];
   const names = new Set();
@@ -104,24 +171,30 @@ function normalize(raw, home) {
     names.add(name);
     const kind = s.kind || (s.repo ? 'git' : s.path ? 'file' : 'dir');
     const src = { ...s, name, kind };
+    const where = kind === 'dir' ? 'root' : kind === 'file' ? 'path' : kind === 'git' ? 'repo' : null;
+    if (where) {
+      if (!s[where]) { errors.push(`source "${name}": ${kind} source needs "${where}"`); continue; }
+      src[where] = absolutePath(s[where]);
+      if (!src[where]) { errors.push(`source "${name}": "${where}" ${NOT_ABSOLUTE}`); continue; }
+    }
     if (kind === 'dir') {
-      if (!s.root) { errors.push(`source "${name}": dir source needs "root"`); continue; }
-      src.root = resolvePath(s.root);
       src.recursive = s.recursive === true;
       src.include = arr(s.include).length ? arr(s.include) : cfg.include;
       src.includeDirs = arr(s.includeDirs);
       src.headers = arr(s.headers);
       src.sourceByName = isPlainObject(s.sourceByName) ? s.sourceByName : {};
-    } else if (kind === 'file') {
-      if (!s.path) { errors.push(`source "${name}": file source needs "path"`); continue; }
-      src.path = resolvePath(s.path);
+      if (src.includeDirs.length && !src.recursive) {
+        warnings.push(`source "${name}": includeDirs has no effect without "recursive": true`);
+      }
     } else if (kind === 'git') {
-      if (!s.repo) { errors.push(`source "${name}": git source needs "repo"`); continue; }
-      src.repo = resolvePath(s.repo);
       src.ref = typeof s.ref === 'string' && s.ref ? s.ref : 'HEAD';
       src.include = arr(s.include).length ? arr(s.include) : cfg.include;
       src.headers = arr(s.headers);
-    } else {
+      if (arr(s.includeDirs).length) {
+        warnings.push(`source "${name}": includeDirs has no effect on a git source; use include globs such as `
+          + '"docs/**/*.md"');
+      }
+    } else if (kind !== 'file') {
       errors.push(`source "${name}": unknown kind "${kind}"`);
       continue;
     }
@@ -129,8 +202,14 @@ function normalize(raw, home) {
   }
   cfg.sources = sources;
   for (const key of ['allow', 'nameAny', 'dirNames', 'fileNames', 'prefixes']) cfg.deny[key] = arr(cfg.deny[key]);
-  cfg.deny.allow = cfg.deny.allow.map(resolvePath);
-  cfg.deny.prefixes = cfg.deny.prefixes.map(expandHome);
+  cfg.deny.allow = absolutePaths(cfg.deny.allow, 'deny.allow', errors);
+  const prefixes = [];
+  for (const p of cfg.deny.prefixes) {
+    const e = expandHome(p);
+    if (isAbsolute(e)) prefixes.push(e);
+    else errors.push(`deny.prefixes: "${p}" ${NOT_ABSOLUTE}`);
+  }
+  cfg.deny.prefixes = prefixes;
   cfg.secrets.extra = arr(cfg.secrets.extra);
   cfg.dates.fromBody = arr(cfg.dates.fromBody);
   cfg.records = Array.isArray(cfg.records) ? cfg.records.filter(isPlainObject) : [];
@@ -144,6 +223,7 @@ function normalize(raw, home) {
   for (const [k, v] of Object.entries(DEFAULTS.chunk)) {
     if (!(typeof cfg.chunk[k] === 'number' && cfg.chunk[k] > 0)) { errors.push(`chunk.${k} must be positive`); cfg.chunk[k] = v; }
   }
+  checkTypes(cfg, errors);
   for (const r of cfg.records) {
     if (r.type !== 'log' && r.type !== 'list') errors.push(`records: unknown type "${r.type}"`);
     for (const key of ['entry', 'stamp']) {
@@ -152,6 +232,7 @@ function normalize(raw, home) {
     }
   }
   cfg.errors = errors;
+  cfg.warnings = warnings;
   return cfg;
 }
 
@@ -176,7 +257,9 @@ function isUnder(child, parent) {
   if (process.platform === 'win32') { c = c.toLowerCase(); p = p.toLowerCase(); }
   if (c === p) return true;
   const rel = path.relative(p, c);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  // Only a ".." segment leads out: a name such as "..plan.md" is inside.
+  const up = rel === '..' || rel.startsWith('..' + path.sep) || rel.startsWith('../');
+  return rel !== '' && !up && !path.isAbsolute(rel);
 }
 
 function inScope(cfg, cwd) {

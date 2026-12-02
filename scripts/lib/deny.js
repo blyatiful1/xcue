@@ -47,11 +47,13 @@ function globMatch(glob, s) {
   return globRegex(glob).test(String(s).toLowerCase());
 }
 
-// Match a glob against a relative path: globs without "/" match the file name, others the whole path.
+// Match a glob against a relative path: globs without a separator match the file name, others the whole path. A
+// backslash is a separator in the glob too: docs\*.md is docs/*.md.
 function matchRel(glob, rel) {
+  const g = String(glob).replace(/\\/g, '/');
   const r = String(rel).replace(/\\/g, '/');
-  if (!String(glob).includes('/')) return globMatch(glob, r.slice(r.lastIndexOf('/') + 1));
-  return globMatch(glob, r);
+  if (!g.includes('/')) return globMatch(g, r.slice(r.lastIndexOf('/') + 1));
+  return globMatch(g, r);
 }
 
 function segs(p) {
@@ -65,6 +67,13 @@ function prefixMatches(patternSegs, pathSegs) {
     if (!globMatch(patternSegs[i], pathSegs[i])) return false;
   }
   return true;
+}
+
+// A drive-letter or UNC path is absolute on every platform, so Windows paths in a config normalise anywhere.
+function absPath(p) {
+  const s = String(p);
+  if (/^[A-Za-z]:[\\/]/.test(s) || /^\\\\[^\\]/.test(s)) return path.win32.resolve(s);
+  return path.resolve(s);
 }
 
 function plainUnder(pathN, baseN) {
@@ -81,14 +90,18 @@ function makeDeny(cfg, opts = {}) {
   const fileNames = list('fileNames');
   const home = os.homedir();
   const expand = (p) => (p === '~' ? home : p.startsWith('~/') || p.startsWith('~\\') ? path.join(home, p.slice(2)) : p);
-  const prefixes = (d.prefixes || []).map((p) => segs(path.resolve(expand(p))));
-  const allow = (d.allow || []).map((p) => segs(path.resolve(expand(p))));
+  const prefixes = (d.prefixes || []).map((p) => segs(absPath(expand(p))));
+  const allow = (d.allow || []).map((p) => segs(absPath(expand(p))));
+  // Session transcripts and memory notes live in <config dir>/projects, and Claude Code's config dir is
+  // CLAUDE_CONFIG_DIR when that is set.
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR;
   const always = [
     cfg && cfg.xcueHome,
     cfg && cfg.indexDir,
     path.join(home, '.claude', 'projects'),
+    claudeDir && path.join(absPath(expand(claudeDir)), 'projects'),
     ...(opts.always || []),
-  ].filter(Boolean).map((p) => normPath(path.resolve(p)));
+  ].filter(Boolean).map((p) => normPath(absPath(p)));
 
   // Returns null when allowed, else the name of the rule that denied it.
   // abs: absolute path. rel: path below the source root ("" for the root itself). isDir: folder or file.
@@ -105,7 +118,10 @@ function makeDeny(cfg, opts = {}) {
     }
     if (prefixes.length) {
       const ps = absN.split('/').filter((s) => s !== '');
-      if (prefixes.some((p) => prefixMatches(p, ps)) && !allow.some((a) => prefixMatches(a, ps))) return 'prefixes';
+      if (prefixes.some((p) => prefixMatches(p, ps)) && !allow.some((a) => prefixMatches(a, ps))) {
+        // A folder on the way to an allowed path is entered; its other contents stay denied.
+        if (!(isDir && allow.some((a) => a.length > ps.length && ps.every((s, i) => globMatch(a[i], s))))) return 'prefixes';
+      }
     }
     return null;
   }
