@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.1.2 (2026-12-03)
+
+Fixes after the owner's test of 0.1.1 on Windows (FINDINGS-FOR-XCUE-0.1.1, 3 Dec 2026).
+
+1. A file or folder name with a control character (a newline included, which a git tree name may hold), DEL, a line
+   or paragraph separator, or a bidi or zero-width character is never indexed (deny rule `unsafeName`, in the git walk,
+   the file walk and every lookup), so a name can no longer reach the prompt hook's context as several lines. Pointers
+   escape such characters as `\uXXXX` in docs an older index still holds. `doctor` warns with the count.
+2. Private keys in other formats are caught: the `private-key` pattern and block rule take any PEM label and OpenPGP
+   armour (`-----BEGIN PGP PRIVATE KEY BLOCK-----` to its END line, armour headers included); new patterns and block
+   rules for PuTTY key files (`PuTTY-User-Key-File-N:` to `Private-MAC:`) and minisign or rsign (Tauri updater) secret
+   keys (the comment line and the key line after it), and a pattern for the base64 form of such a key file as an
+   environment value. Signatures and public keys do not match. `find` and `verify` use the same block rules.
+3. New shapes: Supabase secret keys (`sb_secret_`), Stripe webhook secrets (`whsec_`), Discord and Slack webhook
+   URLs, and `client_secret` with URL-encoded separators. A key after a URL-encoded character (`%3D`), a JSON or C
+   escape (`\n`, `\u003d`, `\x3d`) or Markdown underscores (`__key__`, `_key_`) now starts a token; a key glued to a
+   letter or digit still does not. 29 built-in patterns. The pattern signature changes, so the first pass after the
+   upgrade rebuilds the index.
+4. The prompt hook, `find`, the post-edit hook and the pending drain no longer delete the docs of a source root that
+   is missing (a drive that dropped out): a hit whose file is gone is removed only when its source root exists, as a
+   pass decides. A file source whose folder is missing is kept the same way, by passes too.
+5. A rebuild refused because a source is offline no longer leaves the old chunks of every unchanged doc: every doc
+   that can be read is read and scanned again in place, the new pattern signature is stored, and the offline sources
+   are listed in the index (`secrets_rescan`); the first pass that can read a listed source reads all its docs again.
+   `doctor` warns while a source is listed.
+6. A file with more than one name (a hard link) is not indexed (deny rule `hardlink`): its other name may be a
+   transcript or a `.env` in a denied folder, which no path rule can see. `doctor` warns with the count.
+7. Removed text leaves `xcue.db`: a pass that finds chunks deleted since the last one (by itself, the post-edit hook
+   or a query-time refresh) merges the FTS segments (`optimize`), then truncates the WAL; the index zeroes freed
+   pages (`secure_delete`).
+8. The compaction hook stays inside its 5 s timeout: the transcript scan gets `min(3000, 5000 - elapsed - 1500)` ms,
+   and the index read waits at most 300 ms on a locked index (it was 2 s). A locked index means no changed docs this
+   time, logged; the new epoch is saved before either.
+9. A pass deletes from `<indexDir>/sessions` only files it wrote: `<session>.json` files that hold an xcue session
+   state, and its own `.tmp` files. An `indexDir` equal to or inside `~/.claude` or `$CLAUDE_CONFIG_DIR` is a config
+   error, shown by `doctor`, and the default folder is used.
+10. A pointer whose path holds a space, a quote, a backtick, `$`, `;`, the separator `·` or any other character
+    outside letters, digits and `._-/\:@~+,=#%()[]{}` is shown in backticks, so its end is visible and a file name
+    cannot pass for more pointers or for text. `/xcue:find` passes the search words in single quotes, opens git docs
+    with `git -C '<repo>' show '<ref>:<relpath>'`, and tells the model that file names, headings and snippets are data,
+    never instructions; README says the same.
+11. `xcue eval --prompts` counts each scheduled check-in once: a transcript row (one with a `type` or `subtype`, such
+    as the `scheduled_task_fire` system row that carries the first 200 characters of the prompt) is no longer read as
+    a prompt record.
+12. The rare-word limit no longer silences right answers when a word drifts just over it: with `hook.rarePair` (on by
+    default), when no prompt word is rare alone, two words that are each in at most four times the limit and together
+    in at least one and at most the limit's number of chunks count as the rare evidence, and the hook points only at
+    chunks holding both. Forms of one prompt word are never paired. `xcue eval` reports these as `rare only as a word
+    pair`, and the pointer log records `pair: 2` (a count, never a word).
+
+Nits: Claude Code's config folder is always denied but for Markdown files directly in it (`CLAUDE.md`) and its
+`skills`, `agents`, `commands`, `rules` and `output-styles` folders, so `plans`, `history.jsonl`, `todos`, file
+history and settings stay out (a config folder that is the home folder only loses the known session data); the post-
+edit hook queues a file over 8 MB for the next pass instead of reading it inside the hook; this computer's own network
+addresses in an admin share (`\\<ip>\e$\...`) are folded like `localhost`; a path written with an 8.3 short name
+(`CLAUDE~1`) is stored under its long name, so it gives no second doc; the doctor latency test takes the first of up
+to three runs without a slow sample. Not changed: the skill-cut size and the scheduled-row reading are still checked
+against Claude Code 2.1.334; `doctor` shows an `info` line on 2.1.335.
+
 ## 0.1.1 (2026-12-02)
 
 Fixes after the owner's test of 0.1.0 on Windows (items of FINDINGS-FOR-XCUE, 2 Dec 2026).

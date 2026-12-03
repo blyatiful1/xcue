@@ -610,6 +610,11 @@ for a version number. So there is no score threshold. The hook stays silent when
 When it does speak, it shows only hits that contain at least one rare form. The check is a second MATCH of the rare
 forms restricted to the candidate rowids.
 
+A word just under the rare limit goes over it with a few new chunks, so a fixed share of the corpus silences right
+answers as the corpus grows (0.1.1 owner test: 79 memory notes pushed two answered words over). With `hook.rarePair`
+(on by default), when no prompt word is rare alone, two words each in at most four times the limit count as rare
+together when at least one and at most the limit chunks hold both; the hook then shows only chunks holding both.
+
 **Exact id match:** a query form that is an id, a version or a path (it contains a digit, `.`, `\` or `:`) and
 matches a whole indexed token.
 

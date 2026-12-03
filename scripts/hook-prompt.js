@@ -92,9 +92,11 @@ async function main() {
     return said.picks ? said.picks.map((c) => c.hit) : [];
   };
   const res = query.run(cfg, input.prompt, { mode: 'hook', k: cfg.hook.k, shown });
-  // Counts only: forms, rare and typo hold prompt words.
+  // Counts only: forms, rare, rarePair and typo hold prompt words.
   rec.forms = res.forms.length;
   rec.rare = res.rare.length;
+  // 2 when no form was rare alone and two were rare together (query.js, rarePair); the field is absent otherwise.
+  if (res.rarePair && res.rarePair.length) rec.pair = res.rarePair.length;
   if (res.silent) return finish(res.silent);
   const said = choose(cfg, res, state, cwd, pointer);
   if (said.silent) return finish(said.silent);

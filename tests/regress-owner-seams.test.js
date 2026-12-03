@@ -211,8 +211,16 @@ test('seam doctor: the new lines come in a fixed order, the summary last', (t) =
     cwd: env.base, env: env.childEnv(), encoding: 'utf8', timeout: 60000,
   });
   assert.equal(run(['index', '--quiet']).status, 0);
-  const r = run(['doctor']);
-  assert.equal(r.status, 0, r.stdout + r.stderr);
+  // Doctor times three runs of the prompt hook and warns when their median is 100 ms or more. Beside the other test
+  // files of the suite a run can take a little longer (106 ms was seen), which says nothing about the hook. So doctor
+  // gets three tries, and the first without the latency warning is the one checked: a hook that is slow for real
+  // warns in all three and still fails here.
+  let r;
+  for (let i = 0; i < 3; i++) {
+    r = run(['doctor']);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    if (!/^warn {2}hook latency, /m.test(r.stdout)) break;
+  }
   const lines = r.stdout.split('\n').filter((l) => l !== '');
   const at = (re) => {
     const i = lines.findIndex((l) => re.test(l));
@@ -227,7 +235,7 @@ test('seam doctor: the new lines come in a fixed order, the summary last', (t) =
     at(/^ok {4}index /),
     at(/^ok {4}index lock: free, no pass running$/),
     at(/^ok {4}FTS errors /),
-    at(/^ok {4}secret patterns: 22 built in, 0 extra$/),
+    at(/^ok {4}secret patterns: \d+ built in, 0 extra$/),
     at(/^ok {4}hook latency, /),
     at(/^-- {4}skill cut: /),
     at(/^info {2}Claude Code version check skipped \(XCUE_DOCTOR_CLAUDE=off\)$/),

@@ -7,6 +7,17 @@ const fs = require('fs');
 const path = require('path');
 
 const HOOK = 'hook-post-edit';
+// A file over this size is not read inside the hook (a 40 MB file took half of the 10 s timeout): it is queued for
+// the next pass, as a file is when the index is busy.
+const MAX_INLINE_BYTES = 8 * 1024 * 1024;
+
+function sizeOf(abs) {
+  try {
+    return fs.statSync(abs).size;
+  } catch {
+    return 0;
+  }
+}
 
 function isOff() {
   return String(process.env.XCUE || '').trim().toLowerCase() === 'off';
@@ -43,7 +54,14 @@ async function main() {
   const walk = require('./lib/walk');
   const { makeDeny } = require('./lib/deny');
   if (!walk.resolveFile(cfg, abs, makeDeny(cfg))) return;
-  require('./lib/indexer').reindexOrPend(cfg, abs);
+  const indexer = require('./lib/indexer');
+  if (sizeOf(abs) > MAX_INLINE_BYTES) {
+    // The pass that drains the queue checks the path again (sources, deny rules, the eval question sets).
+    fs.mkdirSync(cfg.indexDir, { recursive: true });
+    fs.appendFileSync(indexer.pendingPath(cfg.indexDir), abs + '\n');
+    return;
+  }
+  indexer.reindexOrPend(cfg, abs);
 }
 
 function fail(err) {

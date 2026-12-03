@@ -159,7 +159,33 @@ function addPrompt(state, key) {
   return state;
 }
 
-// Remove session files (and stray tmp files) not written for maxAgeMs. Returns how many were removed.
+// The names this module writes, and no other: fileFor gives <sanitized id>.json, save writes it through
+// <that name>.<pid>.<up to 8 base-36 characters>.tmp. cleanup deletes nothing else: indexDir is a configured folder,
+// and its "sessions" folder may hold another program's files (Claude Code keeps one of that name in its config folder).
+const SESSION_FILE = /^[A-Za-z0-9_-]{1,128}\.json$/;
+const TEMP_FILE = /^[A-Za-z0-9_-]{1,128}\.json\.\d{1,10}\.[0-9a-z]{0,8}\.tmp$/;
+// A state file is far smaller; a larger file is not read and stays.
+const MAX_STATE_BYTES = 64 * 1024 * 1024;
+
+// Whether the file holds a session state as save writes it under that name: version 1, a session id that sanitises
+// to the file's name, and the counters and lists of fresh(). Anything else (another program's JSON, a file that does
+// not parse) is not xcue's to delete.
+function isOwnState(file, name, size) {
+  if (size > MAX_STATE_BYTES) return false;
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return false;
+  }
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw) && raw.v === 1
+    && typeof raw.session === 'string' && sanitize(raw.session) + '.json' === name
+    && Number.isFinite(raw.epoch) && Number.isFinite(raw.chars) && Array.isArray(raw.pointers)
+    && typeof raw.updated === 'string';
+}
+
+// Remove session files (and stray tmp files) not written for maxAgeMs: only files named as this module names them,
+// and a .json only when it holds a session state. Returns how many were removed.
 function cleanup(indexDir, maxAgeMs = MAX_AGE_MS) {
   if (isDry()) return 0;
   const dir = sessionsDir(indexDir);
@@ -168,11 +194,13 @@ function cleanup(indexDir, maxAgeMs = MAX_AGE_MS) {
   const cutoff = Date.now() - maxAgeMs;
   let removed = 0;
   for (const name of names) {
-    if (!name.endsWith('.json') && !name.endsWith('.tmp')) continue;
+    const state = SESSION_FILE.test(name);
+    if (!state && !TEMP_FILE.test(name)) continue;
     const file = path.join(dir, name);
     try {
       const st = fs.lstatSync(file);
       if (!st.isFile() || st.mtimeMs >= cutoff) continue;
+      if (state && !isOwnState(file, name, st.size)) continue;
       fs.unlinkSync(file);
       removed++;
     } catch { /* raced with another process */ }

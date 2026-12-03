@@ -53,6 +53,14 @@ const KEYS = {
   'sendgrid-key': 'S' + 'G.' + r('aB3_-', 4) + 'aB' + '.' + r('aB3_-', 8) + 'aB3',
   'telegram-bot-token': '1234' + '56789' + ':A' + 'A' + r('aB3_-', 6) + 'aB3',
   'xai-key': 'x' + 'ai-' + r('aB3', 8),
+  // 0.1.2
+  'putty-key': 'PuTTY-User-Key' + '-File-3: ssh-ed25519',
+  'minisign-key': 'untrusted comment: ' + 'rsign encrypted secret key',
+  'minisign-key-b64': Buffer.from('untrusted comment: ' + 'minisign encrypted secret key\nRWQ').toString('base64'),
+  'supabase-secret': 'sb_' + 'secret_' + r('aB3_-', 5),
+  'stripe-webhook-secret': 'wh' + 'sec_' + r('aB3+/', 6),
+  'discord-webhook': 'https://discord.com/api/web' + 'hooks/' + '1234567890' + '12345678/' + r('aB3_-', 14),
+  'slack-webhook': 'https://hooks.slack' + '.com/services/' + 'T0000AAAA/' + 'B0000BBBB/' + r('aB3x', 6),
 };
 
 // More shapes per pattern: OpenAI project, service-account and admin keys, Stripe test and restricted keys, the other
@@ -141,7 +149,8 @@ test('a token boundary is required before the prefix', () => {
   assert.equal(secrets.scan('the task-abcdefghijklmnopqrstuvwxyz plan'), null);
   assert.equal(secrets.scan('MYAKIA' + r('A1B2', 4)), null);
   assert.equal(secrets.scan('x' + KEYS['github-pat']), null);
-  assert.equal(secrets.scan('_' + KEYS['google-api-key']), null);
+  assert.equal(secrets.scan('x_' + KEYS['google-api-key']), null);
+  assert.equal(secrets.scan('a-_' + KEYS['google-api-key']), null);
   for (const name of ['github-token', 'stripe-key', 'riot-key', 'huggingface-token', 'discord-bot-token', 'gitlab-token',
     'npm-token', 'pypi-token', 'sendgrid-key', 'telegram-bot-token', 'xai-key']) {
     assert.equal(secrets.scan('x' + KEYS[name]), null, name);

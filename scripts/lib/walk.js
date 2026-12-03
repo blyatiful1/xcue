@@ -69,6 +69,13 @@ function lstatQuiet(p) {
   }
 }
 
+// A file with more than one name (a hard link) is not taken: the deny rules judge a path, and another name of the same
+// file may be a transcript, a .env or a key in a denied folder. Neither realpath nor lstat tells which names a file
+// has, so every one is skipped and counted as denied by 'hardlink', which doctor shows.
+function hardLinked(st) {
+  return st.nlink > 1;
+}
+
 function dirEntryOf(src, abs, rel, isHeader, st) {
   return {
     source: effectiveSource(src, rel), sourceName: src.name, kind: 'file', abs, rel, root: src.root, isHeader,
@@ -173,6 +180,7 @@ function walkDir(src, limits, deny, stats, out, seen) {
       if (rule) { countDenied(stats, rule); continue; }
       const st = lstatQuiet(abs);
       if (!st || !st.isFile()) continue;
+      if (hardLinked(st)) { countDenied(stats, 'hardlink'); continue; }
       const key = pathKey(abs);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -191,6 +199,7 @@ function walkFile(src, deny, stats, out, seen) {
   if (!st.isFile()) return 0;
   const rule = fileDenied(deny, src.path);
   if (rule) { countDenied(stats, rule); return 0; }
+  if (hardLinked(st)) { countDenied(stats, 'hardlink'); return 0; }
   const key = pathKey(src.path);
   if (seen.has(key)) return 0;
   seen.add(key);
@@ -241,12 +250,13 @@ function resolveInDir(src, file, limits, deny) {
   }
   if (check(file, rel, false)) return null;
   st = lstatQuiet(file);
-  if (!st || !st.isFile()) return null;
+  if (!st || !st.isFile() || hardLinked(st)) return null;
   const real = process.platform === 'win32' ? realTail(file, parts.length) : null;
   if (real && shortNameDenied(check, src.root, parts, real)) return null;
-  // The walk's spelling, the configured root and the names on disk, so the doc is found under the path the walk
-  // stored: on Windows a caller may write C:\Users\... for a root configured as c:/users/... .
-  const names = real && real.every((n, i) => n.toLowerCase() === parts[i].toLowerCase()) ? real : parts;
+  // The walk's spelling: the configured root and the names on disk, so the doc is found under the path the walk
+  // stored. On Windows a caller may write C:\Users\... for a root configured as c:/users/..., or a folder by its 8.3
+  // short name (CLAUDE~1 for .claude), which would otherwise give the same file a second doc until the next pass.
+  const names = real || parts;
   return dirEntryOf(src, path.join(src.root, ...names), names.join('/'), isHeader, st);
 }
 
@@ -283,7 +293,7 @@ function resolveFile(cfg, abs, deny) {
     if (src.kind === 'file') {
       if (!samePath(file, path.resolve(src.path))) continue;
       const st = lstatQuiet(src.path);
-      if (!st || !st.isFile()) return null;
+      if (!st || !st.isFile() || hardLinked(st)) return null;
       if (fileDenied(deny, src.path)) return null;
       return fileEntryOf(src, st);
     }
@@ -295,10 +305,24 @@ function resolveFile(cfg, abs, deny) {
   return null;
 }
 
+// True when p lies under a dir source whose root is missing (an unmounted drive, a renamed folder), or is the file of
+// a file source whose folder is missing: its doc is unseen, not gone, and is kept as a pass keeps it (indexer collect).
+function missingRoot(cfg, p) {
+  if (!p || typeof p !== 'string') return false;
+  for (const src of (cfg && cfg.sources) || []) {
+    if (src.kind === 'dir' && src.root && isUnder(p, src.root) && !lstatQuiet(src.root)) return true;
+    if (src.kind === 'file' && src.path && samePath(path.resolve(p), path.resolve(src.path))
+      && !lstatQuiet(path.dirname(src.path))) return true;
+  }
+  return false;
+}
+
 // One line for a stats.bounds entry, as the log, index and doctor show it.
 function boundText(b) {
   if (b && b.kind === 'unreadable') return `source "${b.source}" could not read ${b.at} (${b.code || 'error'})`;
   return `source "${b.source}" stopped at the ${b.kind} limit (${b.at})`;
 }
 
-module.exports = { walkSources, resolveFile, effectiveSource, headerFlag, boundText, checkerFor, fileDenied };
+module.exports = {
+  walkSources, resolveFile, effectiveSource, headerFlag, boundText, checkerFor, fileDenied, missingRoot, hardLinked,
+};

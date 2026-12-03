@@ -64,7 +64,9 @@ nothing at all.
 
 `meta` keys: `schema` (`"1"`), `df_at` (ISO), `n_chunks` (at the last df refresh), `chunks_changed` (since the last
 df refresh), `last_pass` (ISO), `built_at` (ISO, `--full` only, written last), `secrets_sig` (the
-`secrets.signature` of the patterns the index was built with; see `runPass`), `pass_stats` (JSON: `{denied: {rule:
+`secrets.signature` of the patterns the index was built with; see `runPass`), `secrets_rescan` (JSON list of the
+sources whose docs still hold chunks scanned with older patterns, because they could not be read when the patterns
+changed), `fts_deleted` (`'1'` after a chunk deletion until the next FTS merge), `pass_stats` (JSON: `{denied: {rule:
 n}, bounds: [{source, kind, at, code?}], rules: {log: [paths], list: [paths], header: [paths]}, files: {source:
 n}}`; bound kinds are `files`, `depth` and `unreadable` (with the error `code`); each rules list holds at most 1,000
 paths; `denied` rules are those of deny.js plus `always` and `symlink`).
@@ -133,8 +135,14 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
   prefix, separators and value share no character), `compile(extra) → patterns` (a bad user pattern is skipped; an
   empty-matching one is kept and drops every chunk, which doctor fails),
   `scan(text, patterns) → {pattern, index} | null`, `scanAll(text, patterns) → [{pattern, index}]`,
-  `keySpans(lines) → [[start, end]]` (1-based inclusive line spans of private-key blocks: BEGIN line to END line;
-  without an END line, up to the last key-body line: blank, a `Proc-Type`/`DEK-Info`/`Comment` header, or base64),
+  `keySpans(lines) → [[start, end, pattern]]` (1-based inclusive line spans of key blocks: a PEM or OpenPGP block
+  (`private-key`) from BEGIN to END, without an END line up to the last key-body line: blank, a PEM or armour header
+  (`Proc-Type`, `DEK-Info`, `Comment`, `Version`, `Hash`, `Charset`, `MessageID`), or base64; a PuTTY key (`putty-key`)
+  from its `PuTTY-User-Key-File-N:` line to `Private-MAC:`, its body being `Name:` lines and base64; a minisign or rsign
+  secret key (`minisign-key`) as its comment line and the next line that is not blank), `mayHoldKey(text)` (the cheap
+  test before keySpans). The token boundary is a single look-behind; `scan` and `scanAll` scan a text a second time
+  with each URL-encoded character, JSON or C escape and leading underscore run blanked out (same length), when it holds
+  one, so a key after `%3D`, `\n`, `\u003d` or `__` starts a token.
   `signature(patterns) → 16 hex` (sha256 of each name, source and flags; `PATTERNS` when omitted). Never returns the
   matched value.
 - **mask.js**: `makeMasker(cfg) → (text) => text` (e-mail → `[email]`, phone → `[phone]` if `mask.phone`),
@@ -318,8 +326,11 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   (`acquireLock`; if held, return `{skipped: 'locked', ...zero counts}`); swap in a leftover `xcue.db.new` only when it
   has meta `built_at`, else delete it; a changed pass whose `xcue.db` holds docs and whose `meta.secrets_sig` is not
   `scanSignature(cfg)` (other patterns, or none: built by 0.1.0) runs as `full` (`result.rebuilt: 'secret-patterns'`),
-  except with `limitFiles`; a rebuild refused as `incomplete-walk` runs the changed pass after it (with its errors and
-  `refused`) and leaves `secrets_sig` as it was, so the next pass tries again. A `full` build writes `secrets_sig`; a
+  except with `limitFiles`; a rebuild refused as `incomplete-walk` runs the changed pass after it in rescan mode (with
+  its errors, `refused` and `rescanned: true`): every entry the walk sees, and every kept doc of a bounded source, is
+  read and chunked again although unchanged, `secrets_sig` is written, and the sources whose docs could not be read go
+  to `secrets_rescan`. A later changed pass reads every doc of a listed source again once the source can be read, and
+  drops it from the list. A `full` build writes `secrets_sig`; a
   changed pass writes it only when the index was current or empty; a changed pass drains `pending` (moved to `pending.drain`, an empty `pending`
   left behind, busy paths appended back); walks (`walk.walkSources` plus `git.gitEntries` per git source); logs each
   walk bound (`index-bound`, `walk.boundText`); deletes docs not seen (not with `limitFiles`), except those the keep
@@ -336,8 +347,9 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   that changed or went away are repaired in the same transaction: repointed to another doc with the old content, else
   the first is reindexed in its place and the others point to it. Git blobs come from one `cat-file --batch` per 500,
   commit times from one `git log` per repo and ref. Then `df` is refreshed (df empty, more than 5% of chunks changed, or
-  `df_at` older than 24 h), `meta.pass_stats` and `meta.last_pass` are written, session files older than 7 days are
-  removed (`seen.cleanup`), `index.last` is written, and the lock is released (heartbeats throughout, see the lock
+  `df_at` older than 24 h), the FTS segments are merged (`optimize`) when chunks were deleted since the last merge
+  (`meta.fts_deleted`, set by every chunk deletion), followed by `wal_checkpoint(TRUNCATE)`, `meta.pass_stats` and
+  `meta.last_pass` are written, session files older than 7 days are removed (`seen.cleanup`), `index.last` is written, and the lock is released (heartbeats throughout, see the lock
   below). Keep rules (a pass does not delete these
   unseen docs, because the walk could not see all of their source): docs under a dir root that is missing (an unmounted
   drive); docs of a git source whose listing failed; and, of a dir source with any bounds entry (`files`, `depth`,
@@ -407,7 +419,11 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
 
 - `search(db, cfg, text, opts) → result`, opts `{mode: 'hook'|'find', exact, k, since, pathPart, source, typo}`. Result:
   `{mode, forms, selected, rare, hits, silent, error, typo: [{from, to}], postings}`. `silent` is `null` or one of
-  `'no-forms'`, `'no-rare'` (hook mode only; decided before any FTS query), `'no-hits'`, `'fts-error'` (logged with
+  `'no-forms'`, `'no-rare'` (hook mode only; decided before the main FTS query; with `hook.rarePair` on, when no form
+  in the index is rare, the rarest forms of up to `PAIR_WORDS` = 3 prompt words whose df is at most `PAIR_NEAR` = 4
+  times the rare limit are tried in pairs, with one bounded count each; a pair that at least one and at most the limit
+  chunks hold both of is the rare evidence: `res.rarePair = [a, b]`, `res.pairChunks`, and the query becomes
+  `(a AND b) AND (<OR of the selected forms>)`), `'no-hits'`, `'fts-error'` (logged with
   where = `fts-error`). OR mode: forms from `promptForms` (cut at `hook.maxPromptChars`), stemmed with one cached
   `store.stemmer()` for the df lookup (a term missing from df counts 0, so rare); sorted by df and taken while the df
   sum stays within `hook.budget`, at most 32 — the rarest form is always taken. A selected form is rare when its df is
@@ -450,7 +466,9 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
 ## pointer.js, eval.js (§2.1, §10)
 
 - `pointer.display(hit, cwd) → 'path:first-last'` (relative to `cwd` when under it, else absolute; git:
-  `<absolute repo>@<ref>:<relpath>:<first>-<last>`). `pointer.key(hit) → display(hit, '')`, the seen-set key: the
+  `<absolute repo>@<ref>:<relpath>:<first>-<last>`; the path part through `pointer.quote`: a character in `UNSAFE`
+  (C0 and C1 controls, DEL, U+2028/2029, bidi and zero-width characters) becomes `\uXXXX`, and a path that holds
+  anything outside letters, marks, digits and `._/\:@~+,=#%()[]{}-` goes in a Markdown code span). `pointer.key(hit) → display(hit, '')`, the seen-set key: the
   location without the cwd (the stored absolute path, or `repo@ref:relpath`, plus `:first-last`), so a `cd` in the
   session does not make a pointer new again. `pointer.docDisplay(abs, cwd)` (Windows path rules when either path is a
   Windows path). `pointer.line(prefix, items, maxChars) → string | null` (items joined with `SEP` = ` · `, whole line ≤
@@ -503,7 +521,8 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   session only, so keys of the same prompt differ between sessions and no precomputed table matches them),
   `seen.isRepeat(state, key)`, `seen.addPrompt(state, key)` (at most
   `MAX_PROMPTS` = 2,000 per epoch, the oldest dropped first), `seen.cleanup(indexDir, maxAgeMs = 7 days) → removed` (by
-  file age, stray `.tmp` too; nothing under `XCUE_DRY`). Also exported: `MAX_AGE_MS`, `MAX_PROMPTS`, `sanitize`,
+  file age; only names this module writes, `<id>.json` and its `.tmp` files, and a `.json` only when it parses as a
+  session state of its own name; nothing under `XCUE_DRY`). Also exported: `MAX_AGE_MS`, `MAX_PROMPTS`, `sanitize`,
   `sessionsDir`, `fileFor`, `fresh`.
 -  `transcript.scan(file, state, {cwd, home, configDir, budgetMs, firstBytes, readBytes, keep}) → {start, offset, bytes,
   parsed, touches, skills, skipped, stopped: 'eof' | 'budget' | 'missing'}` — incremental from `state.offset` (reset to
@@ -650,7 +669,7 @@ a pass with errors), 2 on usage errors. Details:
   generic list exactly; a folder is generic when its name is on that list or is only a date (a numeric date needs a
   19xx/20xx year, a real month and day and a valid time).
 - `verify` re-reads each doc decoded as the indexer decodes it and reports a stored range that holds a secret, or that
-  overlaps a private-key block (`secrets.keySpans`, pattern `private-key`). It lists docs gone from disk (ENOENT,
+  overlaps a key block (`secrets.keySpans`, the block's pattern name). It lists docs gone from disk (ENOENT,
   ENOTDIR) as `not checked`, not as findings; a doc it cannot read (EISDIR, EACCES, EBUSY, a git source whose `cat-file`
   failed, reported as `git source unreadable: <cause>`) is listed as `not checked` too, the summary adds
   `; N docs could not be read`, and it exits 1.

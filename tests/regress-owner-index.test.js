@@ -757,31 +757,44 @@ test('owner-2: a --limit-files pass on an outdated index stays a changed pass an
   assert.equal(e.pass().rebuilt, 'secret-patterns');
 });
 
-test('owner-2: when a source is offline the rebuild is refused, the changed pass still runs, and the next pass tries again', (t) => {
+test('owner-2: when a source is offline the rebuild is refused, present docs are rescanned in place, the offline source once it is back', (t) => {
   const e = setup(t);
   const other = path.join(e.base, 'other');
   fs.mkdirSync(other);
   fs.writeFileSync(path.join(other, 'o.md'), '# O\n\nofflineword\n');
+  fs.writeFileSync(path.join(other, 'k.md'), `# K\n\n${NEW_SHAPE}\n`);
   e.reload({ sources: [...e.raw.sources, { name: 'other', kind: 'dir', root: other, recursive: true }] });
   e.write('a.md', `# A\n\n${NEW_SHAPE}\n`);
   e.pass();
   const old = metaOf(e.dbFile, 'secrets_sig');
+  assert.equal(e.match(`"${NEW_SHAPE}"`).length, 2, 'both docs hold the new shape before the pattern exists');
   e.reload({ secrets: { extra: [NEW_PATTERN] } });
   fs.renameSync(other, other + '-away');
   const c = e.write('c.md', '# C\n\nwrittenwhileoffline\n');
   const res = e.pass();
   assert.equal(res.rebuilt, 'secret-patterns');
   assert.equal(res.refused, 'incomplete-walk');
+  assert.equal(res.rescanned, true);
   assert.equal(res.swapped, false);
   assert.ok(res.errors.some((m) => /source "other"/.test(m)), res.errors.join('\n'));
   assert.deepEqual(e.match('writtenwhileoffline'), [c], 'the changed pass ran');
   assert.equal(e.match('offlineword').length, 1, 'the offline source\'s docs are kept');
-  assert.equal(metaOf(e.dbFile, 'secrets_sig'), old);
+  // a.md did not change, yet its chunk with the new shape is gone: the present source was rescanned in place.
+  assert.deepEqual(e.match(`"${NEW_SHAPE}"`).map((p) => path.basename(p)), ['k.md']);
+  assert.notEqual(metaOf(e.dbFile, 'secrets_sig'), old);
+  assert.equal(metaOf(e.dbFile, 'secrets_rescan'), '["other"]');
+  assert.match(e.cli(['doctor']).out, /^warn {2}secret patterns: the docs of other were scanned with older patterns/m);
+  // Still offline: no rebuild is tried again, the list stays.
+  const still = e.pass();
+  assert.equal(still.rebuilt, undefined);
+  assert.equal(metaOf(e.dbFile, 'secrets_rescan'), '["other"]');
   fs.renameSync(other + '-away', other);
   const next = e.pass();
-  assert.equal(next.rebuilt, 'secret-patterns');
-  assert.equal(next.swapped, true);
+  assert.equal(next.rebuilt, undefined, 'no rebuild: only the listed source is read again');
   assert.deepEqual(e.match(`"${NEW_SHAPE}"`), []);
+  assert.equal(e.match('offlineword').length, 1);
+  assert.equal(metaOf(e.dbFile, 'secrets_rescan'), '[]');
+  assert.doesNotMatch(e.cli(['doctor']).out, /scanned with older patterns/);
 });
 
 test('owner-2: doctor warns while the index was built with other secret patterns', (t) => {

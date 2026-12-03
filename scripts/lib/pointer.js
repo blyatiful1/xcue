@@ -13,26 +13,49 @@ function int(n) {
   return String(Math.trunc(Number(n)));
 }
 
+// Characters that must never reach the session as they are in a path: C0 and C1 controls (a newline would start a
+// line of its own in the hook's context), DEL, the line and paragraph separators, bidi controls and zero-width
+// characters (which can make a path read as other text). Walks deny such names (deny.js, rule unsafeName); display
+// escapes them in docs an older index still holds.
+const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
+const UNSAFE_G = new RegExp(UNSAFE.source, 'gu');
+// A path made of these alone shows bare; any other character (a space, a quote, a backtick, $, ;, the separator ·)
+// puts it in backticks, so the reader sees where it ends and a file name cannot pass for more pointers or for text.
+const SAFE = /^[\p{L}\p{M}\p{N}._/\\:@~+,=#%()[\]{}-]*$/u;
+
+// The path as a pointer shows it: unsafe characters as \uXXXX, and in a Markdown code span (backticks, more than any
+// run of backticks inside) when it holds anything but SAFE characters.
+function quote(doc) {
+  const s = String(doc).replace(UNSAFE_G, (c) => '\\u' + c.codePointAt(0).toString(16).padStart(4, '0'));
+  if (s === doc && SAFE.test(s)) return s;
+  const runs = s.match(/`+/g);
+  const fence = '`'.repeat(runs ? Math.max(...runs.map((r) => r.length)) + 1 : 1);
+  const pad = s.startsWith('`') || s.endsWith('`') ? ' ' : '';
+  return fence + pad + s + pad + fence;
+}
+
 function isWinPath(p) {
   return typeof p === 'string' && (/^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]/.test(p));
 }
 
 // Relative to cwd when the doc is under it, else absolute. Windows paths are handled on any platform, so a
-// different drive stays absolute.
+// different drive stays absolute. Quoted as quote() says.
 function docDisplay(abs, cwd) {
-  if (!abs || !cwd) return abs || '';
+  if (!abs) return '';
+  if (!cwd) return quote(abs);
   const P = isWinPath(abs) || isWinPath(cwd) ? path.win32 : path.posix;
   const rel = P.relative(cwd, abs);
-  if (!rel || rel === '..' || rel.startsWith('..' + P.sep) || P.isAbsolute(rel)) return abs;
-  return rel;
+  if (!rel || rel === '..' || rel.startsWith('..' + P.sep) || P.isAbsolute(rel)) return quote(abs);
+  return quote(rel);
 }
 
 function gitDoc(hit) {
-  if (hit.repo && typeof hit.relpath === 'string') return `${hit.repo}@${hit.ref || 'HEAD'}:${hit.relpath}`;
-  return hit.path;
+  if (hit.repo && typeof hit.relpath === 'string') return quote(`${hit.repo}@${hit.ref || 'HEAD'}:${hit.relpath}`);
+  return quote(hit.path || '');
 }
 
-// 'path:first-last'; git: '<absolute repo>@<ref>:<relpath>:<first>-<last>'.
+// 'path:first-last'; git: '<absolute repo>@<ref>:<relpath>:<first>-<last>'. The path part in backticks when quote()
+// asks for it.
 function display(hit, cwd) {
   const doc = hit.kind === 'git' ? gitDoc(hit) : docDisplay(hit.path, cwd);
   return `${doc}:${int(hit.start)}-${int(hit.end)}`;
@@ -59,4 +82,4 @@ function line(prefix, items, maxChars) {
   return body ? pre + body : null;
 }
 
-module.exports = { PREFIX_PROMPT, PREFIX_CHANGED, PREFIX_CUT, SEP, display, docDisplay, key, line };
+module.exports = { PREFIX_PROMPT, PREFIX_CHANGED, PREFIX_CUT, SEP, UNSAFE, display, docDisplay, quote, key, line };
