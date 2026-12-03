@@ -1,6 +1,6 @@
 {
   "name": "xcue",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Pointers into your local Markdown docs: on each prompt, up to three path:lines locations from a local full-text index, and after a compaction the docs you read that changed since. No doc text is injected, nothing leaves the machine.",
   "author": {
     "name": "xcue contributors"

@@ -128,20 +128,32 @@ test('item 1: a git name with a newline is never indexed, so the prompt hook can
   assert.equal(line, `${PREFIX}${repo}@HEAD:good.md:1-3`);
 });
 
-test('item 1: a file name with a control, bidi or zero-width character is denied in a walk and a lookup',
-  { skip: IS_WIN && 'Windows cannot hold these names' }, (t) => {
+test('item 1: a file name with a line break is denied in a walk and a lookup',
+  { skip: IS_WIN && 'Windows cannot hold a line break in a name' }, (t) => {
     const e = setup(t);
-    const names = ['a\nb.md', 'c\u202Ed.md', 'e\u200Bf.md', 'g\x7Fh.md'];
-    for (const n of names) e.write(n, '# X\n\nglimmerfox\n');
+    e.write('a\nb.md', '# X\n\nglimmerfox\n');
     const plain = e.write('plain.md', '# P\n\nglimmerfox\n');
     const bad = e.write('dir\nx/inner.md', '# I\n\nglimmerfox\n');
     const r = e.pass();
     assert.deepEqual(e.docs(), [plain]);
-    assert.equal(r.denied.unsafeName, names.length + 1);
-    assert.equal(walk.resolveFile(e.cfg, path.join(e.notes, names[0]), deny.makeDeny(e.cfg)), null);
+    assert.equal(r.denied.unsafeName, 2);
+    assert.equal(walk.resolveFile(e.cfg, path.join(e.notes, 'a\nb.md'), deny.makeDeny(e.cfg)), null);
     assert.equal(walk.resolveFile(e.cfg, bad, deny.makeDeny(e.cfg)), null);
-    assert.match(e.cli(['doctor']).out, /^warn {2}5 files or folders were not indexed because their name holds a control/m);
   });
+
+// NTFS holds these names, so this part runs on Windows too (0.1.2 finding nit: the whole case was skipped there).
+test('item 1: a file name with a bidi, zero-width, tag, variation-selector or filler character is denied', (t) => {
+  const e = setup(t);
+  const names = ['c\u202Ed.md', 'e\u200Bf.md', 'g\x7Fh.md', 'k\u{E0049}\u{E0047}.md', 'v\u{E0100}.md', 's\u00ADy.md',
+    'h\u3164.md'];
+  for (const n of names) e.write(n, '# X\n\nglimmerfox\n');
+  const plain = e.write('plain.md', '# P\n\nglimmerfox\n');
+  const r = e.pass();
+  assert.deepEqual(e.docs(), [plain]);
+  assert.equal(r.denied.unsafeName, names.length);
+  for (const n of names) assert.equal(walk.resolveFile(e.cfg, path.join(e.notes, n), deny.makeDeny(e.cfg)), null, n);
+  assert.match(e.cli(['doctor']).out, /^warn {2}7 files or folders were not indexed because their name holds a control/m);
+});
 
 test('item 10: a pointer shows its path bare only when it holds no space, quote or shell character', () => {
   const at = (p) => pointer.display({ kind: 'file', path: p, start: 3, end: 9 }, '');
@@ -218,8 +230,10 @@ test('item 3: a key after a URL-encoded =, a JSON escape or Markdown underscores
     assert.ok(hit && hit.pattern === 'anthropic-key', s.slice(0, 30));
     assert.ok(secrets.scanAll(s).some((h) => h.pattern === 'anthropic-key'), s.slice(0, 30));
   }
-  // An identifier is still no token start.
-  for (const s of [`my_${key}`, `x${key}`, `-${key}`]) assert.equal(secrets.scan(s), null, s.slice(0, 12));
+  // A key glued to a letter or digit is still no token start. Since 0.1.3 a distinctive prefix may follow '-' or '_'
+  // (0.1.2 finding 2: deploy-ghp_..., ANTHROPIC_KEY_sk-ant-...).
+  for (const s of [`x${key}`, `9${key}`]) assert.equal(secrets.scan(s), null, s.slice(0, 12));
+  for (const s of [`my_${key}`, `-${key}`]) assert.equal((secrets.scan(s) || {}).pattern, 'anthropic-key', s.slice(0, 12));
   // The line a hit is on stays right: blanking keeps the length.
   const text = 'a\nb %20 c\nkey%3D' + key;
   const hit = secrets.scan(text);

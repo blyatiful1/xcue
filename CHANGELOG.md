@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.1.3 (2026-12-03)
+
+Fixes after the owner's test of 0.1.2 (FINDINGS-FOR-XCUE-0.1.2, 3 Dec 2026).
+
+1. Invisible characters in names no longer reach the hook. The rule for unsafe names and for escaping in pointers is
+   now based on Unicode properties: the general categories Cc, Cf, Zl, Zp, Co, Cs and Cn (controls, format
+   characters, line and paragraph separators, private-use, surrogate and unassigned code points), plus the Hangul
+   fillers and the variation selectors, astral ranges included. Tag characters (U+E0000 to U+E007F, which spell ASCII
+   text invisibly), variation selectors U+E0100 to U+E01EF, U+00AD, U+180E and U+3164 are caught; a name with such a
+   character is denied (`unsafeName`) in the file walk, the git walk and every lookup, and a pointer from an older
+   index escapes it as `\uXXXX` or `\u{XXXXX}`. ZWJ and ZWNJ are format characters, so names with emoji sequences or
+   Persian text are refused too; `doctor` counts them. `find` (text and `--json`), `index --list` and `verify` print
+   heading, snippet and path with the same escaping.
+2. A key with a distinctive prefix is caught after `-` or `_` too (`deploy-ghp_...`, `ANTHROPIC_KEY_sk-ant-...`):
+   `ghp_`, `gh[ousr]_`, `github_pat_`, `sk-ant-`, `sk-proj-` and the other OpenAI shapes with a dash, `glpat-`,
+   `xox?-`, `AKIA`, `AIza`, `GOCSPX-`, `hf_`, `npm_`, `pypi-`, `RGAPI-`, `sb_secret_`, `whsec_`, `xai-`, JWTs, the
+   minisign base64 form and the new prefixes of item 6 but `tk_`. A short or ambiguous one (plain `sk-`, `SG.`,
+   `tk_`, Discord and Telegram bot tokens) keeps the strict start, so `task-...` and `risk_...` names stay findable.
+   A letter or digit before a prefix still refuses it.
+3. A key block quoted in Markdown (`> ` before each line, bare `>` on its blank lines) is dropped as one block: the
+   markers are stripped before any line test. Before, an OpenPGP block ended at its first bare `>` line and the rest
+   was indexed.
+4. Discord webhook URLs with an API version (`discord.com/api/v10/webhooks/...`) are caught.
+5. A refused `indexDir` (inside Claude Code's config folder) falls back to `<XCUE_HOME>/index`, not the shared
+   `~/.xcue/index`, so two homes with such a config no longer share one index and delete each other's docs. The
+   config error names the folder used.
+6. More key formats are caught: `-----BEGIN PGP SECRET KEY BLOCK-----` (old armour, as a block), ssh.com keys
+   (`---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----` to its END line), a PEM key encoded in base64 (also inside a base64
+   bundle after a certificate, and wrapped over lines), a wrapped base64 minisign key, a minisign key line without its
+   comment line, age identities (`AGE-SECRET-KEY-1`, also the post-quantum kind), Supabase personal access tokens
+   (`sbp_`), OpenRouter (`sk-or-v1-`), Groq (`gsk_`) and ntfy (`tk_`) tokens, and passwords in URLs
+   (`scheme://user:password@host`; placeholders such as `password`, `changeme`, `<password>`, `$VAR`, `xxxx`, an
+   upper-case name or the user name again are not hits, so example connection strings stay findable). A key after
+   double URL encoding (`%253D`), a quoted-printable `=3D`, `=20`, `=22` or `=27`, or `\"` starts a token. 38
+   built-in patterns; the pattern signature changes, so the first pass after the upgrade rebuilds the index.
+7. A pass that merges deleted chunks out of the FTS segments refreshes `df` right after, so a removed word (also a
+   key a new pattern now drops) leaves the word counts in the same pass, not up to 24 h later. A new index is created
+   with `auto_vacuum=INCREMENTAL` and gives the pages a merge frees back to the file system (`optimize` grew the
+   owner's copy from 28.7 to 32.8 MB); an index created before 0.1.3 gets this with its next `xcue index --full`.
+8. `xcue index --forget <source>` removes every doc of a source, under the index lock, and merges their text out:
+   for a folder that is gone for good, whose docs a pass keeps (it cannot tell it from an unmounted drive) and `--full`
+   refuses to drop. It takes a configured source (by its stored name and by its root, file or repo and ref, so docs a
+   `sourceByName` map renamed go too) or a name only the index still holds. `doctor` warns for each source whose folder
+   is missing while the index keeps docs of it, with the count and the command.
+
+Nits:
+- `client_secret` at the end of a line no longer takes the first word of the next line as its value (the separators
+  are spaces, tabs, quotes, `:` and `=`, no line end).
+- The compaction keeper no longer records a hard-linked file, and `find` withholds the snippet of a file that became
+  hard-linked since it was indexed, as a pass would not read either.
+- Session cleanup deletes a `.tmp` file only when its content is xcue's own (empty, or the start of a session state of
+  the session its name names); a file of another program with a name of the same shape stays.
+- `doctor`'s line for a source at or above Claude Code's config folder says that the `*.md` files directly in it and
+  its skills, agents, commands, rules and output-styles folders are indexed too, not only the memory folders.
+- The unsafe-name test runs on Windows for the names NTFS can hold (bidi, zero-width, tag, variation-selector, filler);
+  only the line-break names are skipped there.
+- The doctor skill runs doctor with `XCUE_DOCTOR_CLAUDE=off`, so it starts no second Claude Code inside the session.
+- The skill-cut model and the scheduled-task rows were read again in the code of Claude Code 2.1.335 and still hold
+  (the cut at 5000 tokens of `length / 4`, the kept 19,900 characters plus the 100-character marker, personal skills
+  before project skills; the fire's meta row with `wakeupSource`, `scheduledTaskId` and `turnOrigin: "scheduled"`, and
+  hook input like a typed prompt's). `doctor` now compares against 2.1.335. Two things the model does not cover, noted
+  for later: Claude Code keeps at most 25,000 tokens of skills in all, most recent first, and drops (does not cut) a
+  skill over that budget; and the kept copy is the rendered skill, `$ARGUMENTS` expanded, so its length can differ from
+  SKILL.md's.
+
+Changed default:
+- `hook.rarePair` is off. In the owner's eval of 0.1.2 the word-pair rule made the hook speak on 15 questions that
+  were silent before: 7 right, 8 wrong (pooled 49 right, 17 silent, 25 wrong, against 42, 32 and 17 without it). A
+  wrong pointer costs a read and attention; silence costs nothing. Set it to `true` to keep the 0.1.2 behaviour.
+
+Not changed, by decision:
+- A file name that reads as an instruction sentence still adds its words to its chunks' title, which is searched.
+  Name words are what makes a well-named doc findable (the `KIND-TOPIC` convention relies on them), and they never
+  reach the session as text: a name is shown only inside a pointer, escaped and in backticks when it holds more than
+  path characters.
+- A chunk the post-edit hook removes, or a query-time refresh drops, is merged out of the FTS segments by the next
+  pass, not at once: a merge rewrites the segments and is too slow for a hook. The README says so.
+
 ## 0.1.2 (2026-12-03)
 
 Fixes after the owner's test of 0.1.1 on Windows (FINDINGS-FOR-XCUE-0.1.1, 3 Dec 2026).

@@ -25,7 +25,7 @@ until the next compaction, about 100 times on average. So xcue:
 - injects no fixed text at session start or after a compaction.
 
 A block of fixed text re-injected after every compaction costs more than it saves. xcue only speaks when a prompt
-holds a rare word that the index knows, or two words that are rare together.
+holds a rare word that the index knows (or, with `hook.rarePair` on, two words that are rare together).
 
 **What it is not:** no embeddings, model, server or network. No summaries. It never writes to your docs, never
 deletes or expires anything, and never injects doc text. Search is SQLite FTS5 ranked by BM25, the setup that found
@@ -127,7 +127,7 @@ takes its default (a source or list entry with a bad path is dropped).
 | `hook.epochCapChars` | `3000` | after this many characters in an epoch, only exact id matches are sent |
 | `hook.budget` | `300000` | postings an OR query may touch; the rarest forms are taken first. Words found in most chunks make a query slower; lower this if `xcue eval --prompts` shows a slow hook |
 | `hook.rareDf` | `0.01` | a form is rare when it is in at most max(20, this share of all chunks) chunks |
-| `hook.rarePair` | `true` | when no prompt word is rare alone, two words that are each in at most four times that many chunks count as rare together if at least one and at most that many chunks hold both; the hook then points only at chunks holding both |
+| `hook.rarePair` | `false` | when no prompt word is rare alone, two words that are each in at most four times that many chunks count as rare together if at least one and at most that many chunks hold both; the hook then points only at chunks holding both. Off by default: in the owner's eval of 0.1.2 it answered 15 questions that were silent before, 7 right and 8 wrong |
 | `hook.maxPromptChars` | `4000` | only the start of a long prompt is read |
 | `hook.notifications` | `"off"` | `"on"` searches background-task notifications too |
 | `hook.skipTags` | `["task-notification"]` | prompts starting with one of these tags are skipped |
@@ -136,7 +136,7 @@ takes its default (a source or list entry with a bad path is dropped).
 | `compact.changedSinceRead` | `true` | after a compaction, point at docs read before it that changed since |
 | `compact.maxPaths` | `5` | at most this many changed docs |
 | `compact.skillCut` | `true` | also point at the part of a long skill that the compacted copy lost |
-| `compact.skillCutChars` | `20000` | where Claude Code cuts a skill's kept text (checked against Claude Code 2.1.334) |
+| `compact.skillCutChars` | `20000` | where Claude Code cuts a skill's kept text (checked against Claude Code 2.1.335) |
 | `compact.maxSkillCuts` | `5` | at most this many cut-skill items, counted apart from the changed docs; a whole number of at least 0 |
 
 **Sources:**
@@ -155,13 +155,20 @@ Files are read as UTF-8, or as UTF-16LE when they start with its byte order mark
 numbers match. A pass never deletes docs it could not see: those beyond a walk bound, in a folder it could not read,
 under a root that is missing (an unmounted drive), of a file source whose folder is missing, or in a git source whose
 listing failed. The prompt hook, `find`, the post-edit hook and the pending drain keep those docs too: a hit under a
-missing root is not taken for a deleted file.
+missing root is not taken for a deleted file. When a folder is gone for good, `xcue doctor` names the source and how
+many docs the index keeps of it; `xcue index --forget <source>` removes them (their text is merged out of `xcue.db`),
+and then remove the source from the config.
 
 **Names and links that are never indexed** (rules `unsafeName` and `hardlink` in the deny counts; `doctor` warns):
 a file or folder whose name holds a control character (a newline included, which a git tree name may hold), DEL,
-a line or paragraph separator, or a bidi or zero-width character, since it could reach the session as more than a
-path; and a file with more than one name (a hard link), since its other name may be a transcript or a `.env` in a
-denied folder, which no path rule can see. Copy a note you want indexed instead of linking it.
+a line or paragraph separator, a format character (bidi controls, zero-width characters, the joiners ZWJ and ZWNJ,
+the soft hyphen, U+180E, and the tag characters U+E0000 to U+E007F, which spell ASCII text invisibly), a variation
+selector, a Hangul filler, or a private-use or unassigned code point, since it could reach the session as more than a
+path or as text no one sees; and a file with more than one name (a hard link), since its other name may be a
+transcript or a `.env` in a denied folder, which no path rule can see. Names with emoji sequences or Persian text often
+hold a joiner, so they are refused too; rename such a file to index it. Copy a note you want indexed instead of
+linking it. `find`, `index --list` and `verify` print such characters escaped (`\u200d`, `\u{e0041}`), in paths and
+in the text they show.
 
 **Default deny entries** (`deny.useDefaults: false` drops them): `nameAny` `*secret*`, `*transcript*`, `*sealed*`;
 `dirNames` `secrets`, `keys`, `.git`, `node_modules`, `tmp`, `build`, `archive*`, `backup*`; `fileNames` `.env*`,
@@ -222,16 +229,26 @@ is indexed one top-level item per unit, all dated by the stamp; the rule applies
 `stampWithin` lines. A rule may also name a `source`.
 
 **Secrets.** Before a chunk is stored, its title, heading and text are scanned for key-shaped secrets: private
-keys (PEM of any kind and OpenPGP `PRIVATE KEY BLOCK`), PuTTY key files, minisign and rsign (Tauri updater) secret
-keys and their base64 form, GitHub (personal, fine-grained, OAuth and app tokens), Anthropic, OpenAI (project,
-service-account and admin keys included), AWS, Slack tokens and webhook URLs, Discord bot tokens and webhook URLs,
-Google API keys and OAuth client secrets, `client_secret` values (also URL-encoded), JWTs, Stripe keys and webhook
-secrets (`whsec_`), Supabase secret keys (`sb_secret_`), Riot, Hugging Face, GitLab, npm, PyPI, SendGrid, Telegram
-bot and xAI keys (29 patterns). A prefix must start a token: it may follow a space or punctuation, a URL-encoded
-character (`key%3Dsk-...`), a JSON or C escape (`\nsk-...`, `\u003dsk-...`) or Markdown underscores (`__sk-...__`),
-but not a letter or digit. A hit drops the chunk and records the doc, line and pattern name, never the value. A chunk
-inside a key block is dropped too, even when none of its lines looks like a key: a PEM or OpenPGP block from BEGIN to
-END, a PuTTY key from its first line to `Private-MAC`, a minisign key's comment line and the key line after it.
+keys (PEM of any kind, OpenPGP `PRIVATE KEY BLOCK` and the older `SECRET KEY BLOCK`, ssh.com keys, and a PEM key
+encoded in base64), PuTTY key files, minisign and rsign (Tauri updater) secret keys (also their base64 form and a key
+line without its comment line), age identities, GitHub (personal, fine-grained, OAuth and app tokens), Anthropic,
+OpenAI (project, service-account and admin keys included), OpenRouter, Groq, AWS, Slack tokens and webhook URLs,
+Discord bot tokens and webhook URLs (also with an API version), Google API keys and OAuth client secrets,
+`client_secret` values (also URL-encoded), JWTs, Stripe keys and webhook secrets (`whsec_`), Supabase secret keys
+(`sb_secret_`) and personal access tokens (`sbp_`), Riot, Hugging Face, GitLab, npm, PyPI, SendGrid, Telegram bot,
+xAI and ntfy (`tk_`) tokens, and passwords in URLs (`scheme://user:password@host`; placeholders such as `password`,
+`changeme`, `<password>`, `$VAR`, `${VAR}`, `{{...}}`, `xxxx`, `****`, an upper-case name or the user name again are
+not hits, so `postgres://user:password@localhost/db` stays findable) (38 patterns). A prefix must start a token: it
+may follow a space or punctuation, a URL-encoded character, also encoded twice (`key%3Dsk-...`, `key%253Dsk-...`), a
+quoted-printable `=3D`, a JSON or C escape (`\nsk-...`, `\u003dsk-...`, `\"`) or Markdown underscores
+(`__sk-...__`), but not a letter or digit. A distinctive prefix (`ghp_`, `sk-ant-`, `glpat-`, `AKIA` and the like)
+may also follow `-` or `_`, so `deploy-ghp_...` and `MY_KEY_sk-ant-...` are caught; a short one (plain `sk-`, `SG.`,
+`tk_`, Discord and Telegram bot tokens) may not, so `task-...` and `risk_...` names stay findable. A hit drops the
+chunk and records the doc, line and pattern name, never the value. A chunk inside a key block is dropped too, even
+when none of its lines looks like a key: a PEM or OpenPGP block or an ssh.com key from BEGIN to END, a PuTTY key from
+its first line to `Private-MAC`, a minisign key's comment line and the key line after it, and a wrapped base64 key
+from its first line through the pure base64 lines after it. A block quoted in Markdown (`> ` before every line) is one
+block.
 Prose that only names a key format stays findable. `secrets.extra` adds your own patterns.
 
 **When the patterns change** (an upgrade that adds key shapes, such as 0.1.0 to 0.1.1, or an edit of
@@ -245,8 +262,12 @@ that can read them. `doctor` warns until the rebuild is done and while a source 
 
 **Deleted text.** The full-text index only marks a deleted chunk as deleted; its terms stay as bytes in the index
 segments until they are merged. A pass that finds chunks deleted since the last one (by itself, the post-edit hook or
-a query-time refresh) merges the segments, and the index zeroes freed pages (`secure_delete`) and truncates its WAL
-after, so a value edited out of a doc, or a deleted doc, leaves no trace in `xcue.db` after the next pass.
+a query-time refresh) merges the segments, then refreshes the word counts (`df`), so a removed word leaves them in the
+same pass, and the index zeroes freed pages (`secure_delete`) and truncates its WAL after. A value edited out of a
+doc, or a deleted doc, leaves no trace in `xcue.db` after the next pass; until then (an edit the post-edit hook
+reindexed, a query-time refresh) the merge waits for that pass. An index created by 0.1.3 or later also gives the
+freed pages back, so merging does not grow the file; an older one reuses them, and `xcue index --full` rebuilds it
+with that setting.
 
 ## Scopes and privacy
 
@@ -266,8 +287,8 @@ decision. The index, the logs and the config stay on your machine.
   backticks, which a shell runs inside double quotes.
 - A path holding anything but letters, digits and `. _ - / \ : @ ~ + , = # % ( ) [ ] { }` (a space, a quote, `$`,
   `;`, the separator `·`) is shown in backticks, `` `notes/My notes.md`:3-9 ``, so its end is visible and a file name
-  cannot pass for more pointers or for text. A control or bidi character, which only an index built before 0.1.2 can
-  hold, is shown as `\uXXXX`.
+  cannot pass for more pointers or for text. A control, format, bidi, tag or other invisible character, which only an
+  index built before 0.1.3 can hold, is shown as `\uXXXX` (`\u{XXXXX}` above U+FFFF).
 - No pointer is repeated within an epoch. After `hook.epochCapChars` characters only exact id matches (a version,
   an id, a path) are sent.
 - No prompt is searched twice within an epoch: a prompt already searched (the same text after trimming and
@@ -290,7 +311,7 @@ Which prompts are searched:
 | starts with `/` (a slash command) | skipped |
 | everything else (typed prompts, scheduled wake-ups) | searched, once per epoch (see above) |
 
-There is no switch for scheduled prompts: Claude Code 2.1.334 runs UserPromptSubmit for a scheduled task's fire with
+There is no switch for scheduled prompts: Claude Code 2.1.335 runs UserPromptSubmit for a scheduled task's fire with
 the stored prompt as is, and the hook input has no field that tells it from a typed prompt (only the transcript row
 does). So the first fire of a check-in in each epoch is searched and the repeats are silent.
 
@@ -346,7 +367,7 @@ scratch, new, index, readme) in a generic folder, or a name that is only a date.
 
 ```
 xcue init [--force]
-xcue index [--changed|--full|--list] [--limit-files N] [--quiet]
+xcue index [--changed|--full|--list|--forget <source>] [--limit-files N] [--quiet]
 xcue find <words> [--exact] [-k N] [--since YYYY-MM-DD] [--path part] [--source name] [--json]
 xcue doctor [--names]
 xcue verify
@@ -358,9 +379,9 @@ xcue eval [<file>] [--misses] [--prompts <file> [--before-prompt]] [--json]
 | Command | Does |
 |---|---|
 | `init` | writes the config template to `XCUE_HOME`; `--force` overwrites an existing config |
-| `index` | updates the index (`--changed`, the default), rebuilds it into `xcue.db.new` and swaps it in (`--full`; the old index is kept when the walk could not see every doc it holds; when the swap fails, `.new` is kept and swapped in by the next pass), or prints what a pass would read with the deny counts per rule and reads nothing (`--list`); `--limit-files N` indexes at most N files as a trial run and keeps the docs not seen (with `--changed` only) |
+| `index` | updates the index (`--changed`, the default), rebuilds it into `xcue.db.new` and swaps it in (`--full`; the old index is kept when the walk could not see every doc it holds; when the swap fails, `.new` is kept and swapped in by the next pass), or prints what a pass would read with the deny counts per rule and reads nothing (`--list`); `--limit-files N` indexes at most N files as a trial run and keeps the docs not seen (with `--changed` only); `--forget <source>` removes every doc of a source whose folder is gone for good (a pass keeps them, and `--full` refuses to drop them), also of a source no longer in the config |
 | `find` | ranked hits (default 8) with heading and snippet; `--exact` needs every word as a whole token; `--path` matches part of the path, case-insensitively, with `/` or `\` |
-| `doctor` | Node and SQLite versions, FTS5 and tokenizer check, config errors and warnings, scopes, missing sources, sources that are links, git sources whose `repo` is not the top folder or whose `ref` names no commit, sources under an always-denied path (warn, naming it), a note on sources at or above Claude Code's projects folders that only their memory folders are indexed (naming each projects folder the source holds), an `info` line when a projects folder the hooks recorded is not the one this environment's `CLAUDE_CONFIG_DIR` names, a warning for a non-recursive source at the projects folder or a project folder (it reads nothing), index size and age, doc and chunk counts, deny counts, walk bounds hit, the files each record and header rule matched, FTS error count, the index lock (free, or held by which pid since when and its last heartbeat, or stale), `secrets.extra` patterns that are invalid, match the empty string or are slow, an index built with other secret patterns than the current ones (the next pass rebuilds it), hook latency of a sample query, the skill-cut size against the installed Claude Code; `--names` lists weak doc names |
+| `doctor` | Node and SQLite versions, FTS5 and tokenizer check, config errors and warnings, scopes, missing sources, sources that are links, git sources whose `repo` is not the top folder or whose `ref` names no commit, sources under an always-denied path (warn, naming it), a note on sources at or above Claude Code's projects folders that only their memory folders are indexed (naming each projects folder the source holds), an `info` line when a projects folder the hooks recorded is not the one this environment's `CLAUDE_CONFIG_DIR` names, a warning for a non-recursive source at the projects folder or a project folder (it reads nothing), index size and age, doc and chunk counts, sources whose folder is missing while the index keeps their docs (with the count and the `index --forget` command), deny counts, walk bounds hit, the files each record and header rule matched, FTS error count, the index lock (free, or held by which pid since when and its last heartbeat, or stale), `secrets.extra` patterns that are invalid, match the empty string or are slow, an index built with other secret patterns than the current ones (the next pass rebuilds it), hook latency of a sample query, the skill-cut size against the installed Claude Code; `--names` lists weak doc names |
 | `verify` | checks every stored doc against the current deny rules and re-reads every indexed line range to scan it for secrets, and flags a range that overlaps a private-key block; prints doc, lines and pattern, never the value; a doc it cannot read fails the check, one deleted since the last pass is only listed |
 | `stats` | from the pointer log and the transcripts: calls and how often the hook spoke per prompt kind, silence reasons, characters per epoch, pointers opened, latency, A/B arms |
 | `miss` | appends `YYYY-MM-DD \| question \| path:lines \| how found` to `<XCUE_HOME>/MISSES.md` |
@@ -370,7 +391,7 @@ Exit codes: 0 success, 1 findings (`verify`, also when it could not read a doc; 
 2 usage errors.
 
 `doctor` marks each line `ok`, `warn`, `FAIL`, `--` (a fact) or `info` (worth knowing, neither a problem nor a
-warning). The skill-cut line is `info` when the installed Claude Code is not 2.1.334, the version the skill-cut model
+warning). The skill-cut line is `info` when the installed Claude Code is not 2.1.335, the version the skill-cut model
 was checked against: re-check `compact.skillCutChars` then. `XCUE_DOCTOR_CLAUDE=off` (any case) makes doctor run no
 `claude --version`: the skill-cut line then shows the configured value only (`--`), followed by
 `info  Claude Code version check skipped (XCUE_DOCTOR_CLAUDE=off)`. The test suite sets it for every doctor it runs,

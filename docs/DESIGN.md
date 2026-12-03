@@ -3,7 +3,7 @@
 Status: design, revision 2, 2 Dec 2026, built as xcue 0.1.0; revision 2.1 (below) is built as 0.1.1. Written for
 the agent that creates the repository.
 Points still open are in section 12. Unless stated otherwise, "measured" means run on Node 22.23 with SQLite 3.54.1
-on Linux (4 cores, warm file cache), and "checked in Claude Code" means read in the code of Claude Code 2.1.334.
+on Linux (4 cores, warm file cache), and "checked in Claude Code" means read in the code of Claude Code 2.1.334 (the skill cut, the skill order and scheduled fires were read again in 2.1.335).
 Appendix B summarises the field evidence this revision draws on. That evidence comes from one long-running
 orchestrator session: weeks long, compacted many times, with many subagents.
 
@@ -123,7 +123,7 @@ wake-ups and 34 came from the person.
 | Input has `agent_id` (a subagent) | Skip. Each agent already starts with about 71,000 tokens; its brief names its files; agents re-read files they have anyway. |
 | Text contains `<task-notification>`, or starts with a tag in `hook.skipTags` | Skip (`hook.notifications: "off"`, the default). Notifications are long result texts, and an any-word query on them matches most of the corpus. |
 | Starts with `/` (a slash command) | Skip. |
-| Everything else (typed prompts and scheduled wake-ups) | Search, once per epoch. A prompt already searched this epoch (the same text after trimming and collapsing white space) is silent (`repeat`) before any query. The pointer dedupe alone did not absorb repeated scheduled prompts: each fire got the next hits, and an exact id in it passed the epoch cap every time. The session file keeps a 16-hex-character key per prompt (HMAC-SHA256 under a random salt of the session, so keys cannot link sessions), never the text, at most 2,000 per epoch. The hook input of a scheduled fire is that of a typed prompt (checked in 2.1.334: only the transcript row says `scheduled`), so there is no switch to skip them; the first fire in each epoch is searched. |
+| Everything else (typed prompts and scheduled wake-ups) | Search, once per epoch. A prompt already searched this epoch (the same text after trimming and collapsing white space) is silent (`repeat`) before any query. The pointer dedupe alone did not absorb repeated scheduled prompts: each fire got the next hits, and an exact id in it passed the epoch cap every time. The session file keeps a 16-hex-character key per prompt (HMAC-SHA256 under a random salt of the session, so keys cannot link sessions), never the text, at most 2,000 per epoch. The hook input of a scheduled fire is that of a typed prompt (checked in 2.1.335: only the transcript row says `scheduled`), so there is no switch to skip them; the first fire in each epoch is searched. |
 
 `hook.skipTags` defaults to `["task-notification"]`; the user can add the wrappers their setup uses.
 
@@ -519,8 +519,13 @@ chunks. Instead:
   with (the built-in ones and `secrets.extra`). A changed pass that finds another signature, or none (an index from
   0.1.0), runs as `--full`. Unchanged docs are not read again, so without this a doc indexed before a pattern existed
   would keep the chunk it now drops, and only a rebuild leaves no trace of its terms in the FTS segments. A rebuild
-  refused because a source is offline falls back to the changed pass and is tried again at the next one;
-  `--limit-files` keeps a changed pass. `doctor` warns while the signatures differ.
+  refused because a source is offline becomes an in-place rescan of every doc that can be read; the offline sources
+  are listed in the index and read again in full by the first pass that can read them. `--limit-files` keeps a
+  changed pass. `doctor` warns while the signatures differ or a source is listed.
+- **A source whose folder is missing keeps its docs.** A pass cannot tell an unmounted drive from a folder deleted
+  for good, so it keeps the docs of a missing root, and `--full` refuses to drop them. The way out is explicit:
+  `doctor` names such a source with the number of docs the index keeps of it, and `xcue index --forget <source>`
+  removes them under the index lock and merges their text out of the file.
 
 **What keeps the index fresh.** The reference ran nightly, so the most important records, written during the day,
 were not found until the next night.
@@ -612,8 +617,12 @@ forms restricted to the candidate rowids.
 
 A word just under the rare limit goes over it with a few new chunks, so a fixed share of the corpus silences right
 answers as the corpus grows (0.1.1 owner test: 79 memory notes pushed two answered words over). With `hook.rarePair`
-(on by default), when no prompt word is rare alone, two words each in at most four times the limit count as rare
-together when at least one and at most the limit chunks hold both; the hook then shows only chunks holding both.
+on, when no prompt word is rare alone, two words each in at most four times the limit count as rare together when at
+least one and at most the limit chunks hold both; the hook then shows only chunks holding both. It is off by default
+since 0.1.3: in the owner's eval of 0.1.2 it made the hook speak on 15 questions that were silent before, 7 right and
+8 wrong, so pooled answers went from 42 right, 32 silent and 17 wrong to 49, 17 and 25. A wrong pointer costs a read
+and attention; silence costs nothing, so a rule right about half the time does not pay. Section 12 keeps the open
+question of a better second test.
 
 **Exact id match:** a query form that is an id, a version or a path (it contains a digit, `.`, `\` or `:`) and
 matches a whole indexed token.

@@ -36,6 +36,8 @@ function setup(t, patch = {}) {
     scopes: [proj],
     sources: [{ name: 'notes', kind: 'dir', root: notes, recursive: true }],
     ...patch,
+    // Off by default since 0.1.3 (the owner's eval: 7 right, 8 wrong of 15 answers); these tests turn it on.
+    hook: { rarePair: true, ...(patch.hook || {}) },
   }));
   env.cfg = config.load();
   env.note = (rel, text) => fs.writeFileSync(path.join(notes, rel), text);

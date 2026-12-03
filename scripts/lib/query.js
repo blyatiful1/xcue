@@ -479,8 +479,17 @@ function readGitDoc(hit) {
 
 function readDoc(hit) {
   try {
-    // Decoded as the indexer decodes it, so the line numbers are the same.
-    return hit.kind === 'git' ? readGitDoc(hit) : chunk.decodeText(fs.readFileSync(hit.path));
+    if (hit.kind === 'git') return readGitDoc(hit);
+    // A file that became hard-linked since it was indexed may now hold another file's text: not read, as a pass
+    // would not read it (walk.hardLinked).
+    const fd = fs.openSync(hit.path, 'r');
+    try {
+      if (require('./walk').hardLinked(fs.fstatSync(fd))) return null;
+      // Decoded as the indexer decodes it, so the line numbers are the same.
+      return chunk.decodeText(fs.readFileSync(fd));
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     return null;
   }

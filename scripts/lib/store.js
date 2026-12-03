@@ -110,9 +110,14 @@ function hasSchema(db) {
 function openWrite(file) {
   const { DatabaseSync } = requireSqlite();
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  const fresh = fileSize(file) <= 0;
   const db = new DatabaseSync(file);
   try {
     db.exec('PRAGMA busy_timeout=2000');
+    // Only in a new file, before WAL mode writes its first page (later it no longer takes effect, and on an existing
+    // file it would wait for the write lock): the pages a purge frees are then given back (indexer settle), so merging
+    // segments does not leave the file larger. A --full build sets it in openBuild.
+    if (fresh) db.exec('PRAGMA auto_vacuum=INCREMENTAL');
     // Freed pages are zeroed, so the text of a deleted chunk or doc does not stay in the file (indexer purgeDeleted).
     db.exec('PRAGMA secure_delete=ON');
     db.exec('PRAGMA journal_mode=WAL');
@@ -149,6 +154,8 @@ function openBuild(file) {
     // The rollback journal is kept in memory, never as xcue.db.new-journal: a pass resumed after another took its lock
     // over would otherwise delete that pass's live journal by name at its next commit. Rollback still works, and a
     // build that crashes is discarded (it has no built_at), so it needs no journal on disk.
+    // The pages a purge frees are given back (indexer settle), so merging segments does not leave the file larger.
+    db.exec('PRAGMA auto_vacuum=INCREMENTAL');
     db.exec('PRAGMA journal_mode=MEMORY');
     db.exec('PRAGMA secure_delete=ON');
     db.exec('PRAGMA synchronous=OFF');
