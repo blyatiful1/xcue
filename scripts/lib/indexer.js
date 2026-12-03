@@ -46,6 +46,8 @@ const RESCAN = 'secrets_rescan';
 // meta key: '1' after chunks were deleted since the last purge. Their terms stay as bytes in the FTS segments until
 // the segments are merged (contentless_delete only marks them deleted), so a pass merges them (purgeDeleted).
 const FTS_DELETED = 'fts_deleted';
+// Docs removed per transaction by index --forget, with a heartbeat between them.
+const FORGET_BATCH = 500;
 
 const DOC_COLS = 'id, source, kind, path, repo, ref, relpath, size, mtime_ms, sha256, blob, n_chunks, dropped, dup_of, superseded';
 
@@ -1090,8 +1092,8 @@ function rescanPending(cfg) {
 }
 
 // Merges the FTS segments after chunks were deleted, so their terms leave the file and do not wait for a --full:
-// contentless_delete only marks a row deleted. secure_delete (store.js) zeroes the freed pages, and the WAL is
-// truncated after, as it holds the old pages too. A reader keeps the WAL from being truncated; the next purge does it.
+// contentless_delete only marks a row deleted. secure_delete (store.js) zeroes the freed pages; settle() then refreshes
+// df and truncates the WAL, which holds the old pages too.
 function purgeDeleted(db, indexDir) {
   if (store.getMeta(db, FTS_DELETED) !== '1') return false;
   keepLock(indexDir);
@@ -1100,10 +1102,29 @@ function purgeDeleted(db, indexDir) {
     store.setMeta(db, FTS_DELETED, '0');
   });
   heartbeat();
-  try {
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  } catch { /* a busy reader: the pages are overwritten later */ }
   return true;
+}
+
+// The end of a pass: deleted FTS rows merged, then df refreshed when they were (so a term of a removed chunk, such as a
+// key a new pattern now drops, does not stay in df until it is due) or when it is due anyway, then the freed pages
+// returned (an index created with auto_vacuum=INCREMENTAL) and the WAL truncated. A reader keeps the WAL from being
+// truncated; the next purge does it.
+function settle(db, indexDir, dfForce) {
+  const purged = purgeDeleted(db, indexDir);
+  const dfRefreshed = !!dfForce || purged || dfDue(db);
+  // One long SQLite step on a large index: a heartbeat on each side.
+  keepLock(indexDir);
+  if (dfRefreshed) store.refreshDf(db);
+  heartbeat();
+  if (purged) {
+    try {
+      db.exec('PRAGMA incremental_vacuum');
+    } catch { /* busy: the free pages are reused by later writes */ }
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch { /* a busy reader: the pages are overwritten later */ }
+  }
+  return { purged, dfRefreshed };
 }
 
 // sig: stored when the index is known to match it (it was current, or empty); null leaves the stored one alone.
@@ -1135,12 +1156,7 @@ function changedPass(cfg, opts, say, sig, rescan) {
           + 'rescanned when they can');
       }
     }
-    const dfRefreshed = dfDue(db);
-    // One long SQLite step on a large index: a heartbeat on each side.
-    keepLock(cfg.indexDir);
-    if (dfRefreshed) store.refreshDf(db);
-    heartbeat();
-    const purged = purgeDeleted(db, cfg.indexDir);
+    const { purged, dfRefreshed } = settle(db, cfg.indexDir, false);
     writePassMeta(db, run.passStats);
     if (sig) store.setMeta(db, SCAN_SIG, sig);
     return result(ctx, run, { pending, dfRefreshed, swapped: false, purged });
@@ -1236,11 +1252,7 @@ function fullPass(cfg, opts, say, sig) {
       });
     } else {
       const run = indexEntries(ctx, opts, false, walked, kept.extra);
-      // One long SQLite step on a large index: a heartbeat on each side.
-      keepLock(cfg.indexDir);
-      store.refreshDf(db);
-      heartbeat();
-      purgeDeleted(db, cfg.indexDir);
+      settle(db, cfg.indexDir, true);
       writePassMeta(db, run.passStats);
       store.setMeta(db, SCAN_SIG, sig);
       store.setMeta(db, RESCAN, '[]');
@@ -1371,6 +1383,49 @@ function runPass(cfg, opts = {}) {
   }
 }
 
+// xcue index --forget <name>: every doc of one source leaves the index, its chunks merged out of the FTS file and df
+// refreshed. For a source whose folder is gone for good: a pass keeps the docs of a missing root (walk.missingRoot) and
+// --full refuses to drop them. The docs are those stored under that source name (a configured source, or one no longer
+// in the config) and, for a configured source, those under its root, file or repo and ref (a sourceByName map may have
+// stored them under another name). Copies are removed first, so a removed original is not re-read for a copy of the
+// same source. Returns {removed, configured, purged, ms}, or {skipped: 'locked' | 'no-index'}.
+function forgetSource(cfg, name, opts = {}) {
+  const t0 = Date.now();
+  const indexDir = cfg.indexDir;
+  const file = store.dbPath(cfg);
+  if (!fs.existsSync(file)) return { skipped: 'no-index' };
+  if (!acquireLock(indexDir)) return { skipped: 'locked' };
+  try {
+    const db = store.openWrite(file);
+    try {
+      const ctx = makeCtx(db, cfg, { say: opts.say });
+      const src = (cfg.sources || []).find((s) => s.name === name) || null;
+      const rows = db.prepare('SELECT id, source, kind, path, repo, ref, dup_of FROM doc').all();
+      const ids = rows.filter((r) => r.source === name || walk.sourceHolds(src, r))
+        .sort((a, b) => (a.dup_of === null) - (b.dup_of === null) || a.id - b.id)
+        .map((r) => r.id);
+      let removed = 0;
+      for (let i = 0; i < ids.length; i += FORGET_BATCH) {
+        keepLock(indexDir);
+        inTx(db, () => {
+          for (const id of ids.slice(i, i + FORGET_BATCH)) if (removeDocIn(ctx, id)) removed++;
+        });
+      }
+      const listed = rescanList(db);
+      if (listed.includes(name)) store.setMeta(db, RESCAN, JSON.stringify(listed.filter((n) => n !== name)));
+      const { purged } = settle(db, indexDir, false);
+      return { removed, configured: !!src, purged, errors: ctx.errors, ms: Date.now() - t0 };
+    } finally {
+      db.close();
+    }
+  } catch (e) {
+    log.error(cfg.xcueHome, 'index', e);
+    throw e;
+  } finally {
+    releaseLock(indexDir);
+  }
+}
+
 // What a pass would read, with deny counts and bounds. Reads no file content and opens no index.
 function listPass(cfg) {
   const errors = [];
@@ -1428,6 +1483,6 @@ function reindexOrPend(cfg, abs, opts = {}) {
 }
 
 module.exports = {
-  runPass, listPass, indexPath, reindexOrPend, removeDoc, acquireLock, releaseLock, lockHeld, lockInfo, lastPassMs,
+  runPass, listPass, forgetSource, indexPath, reindexOrPend, removeDoc, acquireLock, releaseLock, lockHeld, lockInfo, lastPassMs,
   building, evalSets, addEvalSet, pendingPath, scanSignature, scanOutdated, rescanPending, LOCK_STALE_MS,
 };

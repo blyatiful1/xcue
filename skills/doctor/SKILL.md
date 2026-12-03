@@ -11,8 +11,12 @@ The user's arguments: $ARGUMENTS
 Run:
 
 ```bash
-node --no-warnings "${CLAUDE_PLUGIN_ROOT}/scripts/xcue.js" doctor
+XCUE_DOCTOR_CLAUDE=off node --no-warnings "${CLAUDE_PLUGIN_ROOT}/scripts/xcue.js" doctor
 ```
+
+`XCUE_DOCTOR_CLAUDE=off` keeps doctor from starting a second Claude Code (`claude --version`) inside this session; the
+skill-cut line then says the version check was skipped. When the user asks about the Claude Code version, run
+`claude --version` yourself and compare it with the version that line names.
 
 or, when the user asks about doc names (`--names`):
 

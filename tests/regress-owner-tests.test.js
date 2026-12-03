@@ -180,7 +180,7 @@ function fakeClaude(t) {
   fs.mkdirSync(bin);
   const marker = path.join(dir, 'claude-ran');
   fs.writeFileSync(path.join(bin, 'claude'),
-    `#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\necho "2.1.334 (Claude Code)"\n`, { mode: 0o755 });
+    `#!/bin/sh\necho ran >> ${JSON.stringify(marker)}\necho "2.1.335 (Claude Code)"\n`, { mode: 0o755 });
   return { dir, marker, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
 }
 
@@ -203,7 +203,7 @@ test('finding 7: XCUE_DOCTOR_CLAUDE=off: doctor starts no claude and says the ch
   // With the check on, doctor runs the first claude on PATH, the fake: a missing marker below means "not run".
   const on = doctor({});
   assert.ok(fs.existsSync(fake.marker), on.stdout + on.stderr);
-  assert.match(on.stdout, /^ok {4}skill cut: .*; installed 2\.1\.334$/m);
+  assert.match(on.stdout, /^ok {4}skill cut: .*; installed 2\.1\.335$/m);
   assert.doesNotMatch(on.stdout, /version check skipped/);
   for (const value of ['off', ' Off ']) {
     fs.rmSync(fake.marker, { force: true });

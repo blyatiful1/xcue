@@ -512,18 +512,25 @@ test('df refresh: empty df, more than 5% of chunks changed, or older than 24 h',
   r = e.pass();
   assert.equal(r.dfRefreshed, false);
 
-  // 2 chunk changes of 100 (one deleted, one inserted): not yet.
-  fs.writeFileSync(e.file('f000.md'), 'changed0 common\n');
+  // A new file only adds a chunk: 1 change of 101, not yet.
+  fs.writeFileSync(e.file('g000.md'), 'added0 common\n');
   r = e.pass();
   assert.equal(r.dfRefreshed, false);
-  assert.equal(e.get("SELECT value FROM meta WHERE key = 'chunks_changed'").value, '2');
-  // 2 more files: 6 changes in all, more than 5.
-  fs.writeFileSync(e.file('f001.md'), 'changed1 common\n');
-  fs.writeFileSync(e.file('f002.md'), 'changed2 common\n');
+  assert.equal(e.get("SELECT value FROM meta WHERE key = 'chunks_changed'").value, '1');
+  // A changed file deletes a chunk: the pass merges it out and refreshes df, so the removed word leaves df too.
+  fs.writeFileSync(e.file('f000.md'), 'changed0 common\n');
   r = e.pass();
   assert.equal(r.dfRefreshed, true);
+  assert.equal(r.purged, true);
   assert.equal(e.get("SELECT value FROM meta WHERE key = 'chunks_changed'").value, '0');
-  assert.ok(e.get("SELECT n FROM df WHERE term = 'changed1'"));
+  assert.equal(e.get("SELECT n FROM df WHERE term = 'word0'"), undefined);
+  assert.ok(e.get("SELECT n FROM df WHERE term = 'changed0'"));
+  // 6 new files, 6 changes of 107 chunks, more than 5%.
+  for (let i = 1; i <= 6; i++) fs.writeFileSync(e.file(`g00${i}.md`), `added${i} common\n`);
+  r = e.pass();
+  assert.equal(r.dfRefreshed, true);
+  assert.equal(r.purged, false);
+  assert.ok(e.get("SELECT n FROM df WHERE term = 'added1'"));
 
   e.exec("UPDATE meta SET value = ? WHERE key = 'df_at'", new Date(Date.now() - 25 * 3600 * 1000).toISOString());
   r = e.pass();

@@ -139,7 +139,7 @@ function lineAt(text, i) {
   return n;
 }
 
-// The copy Claude Code keeps after a compaction (checked in 2.1.334) is the text the skill was invoked with:
+// The copy Claude Code keeps after a compaction (checked in 2.1.335) is the text the skill was invoked with:
 // 'Base directory for this skill: <dir>\n\n' and SKILL.md after a leading BOM and the front matter, CRs kept. It
 // is cut when Math.round(length / 4) tokens exceed skillCutChars / 4, to its first skillCutChars - 100 characters
 // and a 100-character marker. Returns the index in the file text where the copy ends, or -1 when it is not cut.

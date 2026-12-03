@@ -399,7 +399,7 @@ function queuedRecord(obj, session, agent) {
   };
 }
 
-// A scheduled task's fire (checked in Claude Code 2.1.334): its prompt row is a meta row that carries wakeupSource
+// A scheduled task's fire (checked in Claude Code 2.1.335): its prompt row is a meta row that carries wakeupSource
 // ('schedule_wakeup' or 'loop_wakeup'), scheduledTaskId and turnOrigin 'scheduled'. UserPromptSubmit runs for it
 // with the task's prompt as is, and its hook input has no field that tells it from a typed prompt, so the hook
 // searches it; the dry run must too.

@@ -42,7 +42,7 @@ const line = (o) => JSON.stringify(o);
 const TASK = 'Check-in: look at the narwhal facts and say what changed since the last run. '
   + 'Then list the open items, the owners and the next dates, one per line, and stop. '.repeat(3);
 
-// One scheduled fire as Claude Code 2.1.334 writes it: the system row, then the meta user row.
+// One scheduled fire as Claude Code 2.1.335 writes it: the system row, then the meta user row.
 function fire(base, n) {
   const at = `2026-12-01T0${n}:00:00.000Z`;
   return [

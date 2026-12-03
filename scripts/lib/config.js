@@ -20,7 +20,7 @@ const DEFAULTS = {
   hook: {
     k: 3, maxChars: 500, epochCapChars: 3000, budget: 300000, rareDf: 0.01,
     maxPromptChars: 4000, notifications: 'off', skipTags: ['task-notification'],
-    typo: false, ab: false, rarePair: true,
+    typo: false, ab: false, rarePair: false,
   },
   compact: { changedSinceRead: true, maxPaths: 5, skillCut: true, skillCutChars: 20000, maxSkillCuts: 5 },
 };
@@ -196,9 +196,11 @@ function normalize(raw, home) {
   // Only a folder the config names is checked: the default is xcue's own.
   const claudeDir = indexDir && isPlainObject(raw) && raw.indexDir !== undefined ? insideClaudeConfig(indexDir) : null;
   if (claudeDir) {
-    errors.push(`indexDir "${indexDir}" is inside Claude Code's config folder ${claudeDir}; xcue keeps its index out of `
-      + `that folder, so the default ${resolvePath(DEFAULTS.indexDir)} is used. Name a folder elsewhere`);
-    indexDir = null;
+    // The fallback is under this config's own XCUE_HOME, not the shared ~/.xcue/index: two homes with such a config
+    // would otherwise share one index and delete each other's docs, and ~ may be on a drive the user moved away from.
+    indexDir = path.join(cfg.xcueHome, 'index');
+    errors.push(`indexDir "${absolutePath(cfg.indexDir)}" is inside Claude Code's config folder ${claudeDir}; xcue keeps `
+      + `its index out of that folder, so ${indexDir} is used. Name a folder elsewhere`);
   }
   cfg.indexDir = indexDir || resolvePath(DEFAULTS.indexDir);
   cfg.scopes = absolutePaths(cfg.scopes, 'scopes', errors);

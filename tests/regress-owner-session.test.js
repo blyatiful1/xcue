@@ -352,7 +352,7 @@ test('eval --prompts applies the repeat rule per epoch and counts scheduled fire
     type: 'user', sessionId: 's1', cwd: env.proj, timestamp: iso(Date.now()), message: { role: 'user', content },
     ...extra,
   });
-  // A scheduled task's fire as Claude Code 2.1.334 writes it: a meta row with the task's prompt as is.
+  // A scheduled task's fire as Claude Code 2.1.335 writes it: a meta row with the task's prompt as is.
   const fire = (content) => user(content, {
     isMeta: true, wakeupSource: 'schedule_wakeup', scheduledTaskId: 'task-1', turnOrigin: 'scheduled',
   });
@@ -603,16 +603,16 @@ test('doctor: another Claude Code version is an info line, never a warning; XCUE
     const lines = r.out.split('\n');
     return { ...r, cut: lines.find((l) => l.includes('skill cut:')), summary: lines.filter(Boolean).at(-1) };
   };
-  const same = doctor('2.1.334');
-  assert.match(same.cut, /^ok {4}skill cut: .*; installed 2\.1\.334$/);
+  const same = doctor('2.1.335');
+  assert.match(same.cut, /^ok {4}skill cut: .*; installed 2\.1\.335$/);
   const other = doctor('2.1.400');
   assert.equal(other.code, same.code);
-  assert.match(other.cut, /^info {2}skill cut: compact\.skillCutChars 20000; .*; installed 2\.1\.400, not the 2\.1\.334 the skill-cut model was checked against: re-check compact\.skillCutChars$/);
+  assert.match(other.cut, /^info {2}skill cut: compact\.skillCutChars 20000; .*; installed 2\.1\.400, not the 2\.1\.335 the skill-cut model was checked against: re-check compact\.skillCutChars$/);
   assert.equal(other.summary, same.summary, 'the info line counts as no warning');
   assert.ok(!/^warn .*skill cut/m.test(other.out));
   fs.rmSync(ran, { force: true });
   const off = doctor('2.1.400', { XCUE_DOCTOR_CLAUDE: 'off' });
-  assert.match(off.cut, /^-- {4}skill cut: compact\.skillCutChars 20000; the default 20000 matches Claude Code 2\.1\.334 \(5000 tokens x 4 chars, minus a 100-character marker\)$/);
+  assert.match(off.cut, /^-- {4}skill cut: compact\.skillCutChars 20000; the default 20000 matches Claude Code 2\.1\.335 \(5000 tokens x 4 chars, minus a 100-character marker\)$/);
   assert.match(off.out, /^info {2}Claude Code version check skipped \(XCUE_DOCTOR_CLAUDE=off\)$/m);
   assert.equal(fs.existsSync(ran), false, 'claude was not run');
   assert.equal(off.summary, same.summary);

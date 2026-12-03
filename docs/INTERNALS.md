@@ -84,6 +84,9 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
   warn). Every configured path (`indexDir`, `scopes`, `root`, `path`, `repo`, `deny.allow`, `deny.prefixes`) must be a
   string that is absolute after `~` expansion (a drive-letter or UNC path counts on every platform); otherwise it is an
   error and never resolved against the cwd: `indexDir` falls back to the default, a source or list entry is dropped.
+  An `indexDir` the config names inside Claude Code's config folder (`~/.claude` or `$CLAUDE_CONFIG_DIR`, equal or
+  below) is an error too, and falls back to `<XCUE_HOME>/index`, not the shared default, so two homes with such a
+  config do not share one index and delete each other's docs.
   Also errors, each falling back to the default: a top-level config that is not an object, a section of the wrong type,
   the booleans `deny.useDefaults`, `mask.email`, `mask.phone`, `hook.typo`, `hook.ab`, `compact.changedSinceRead`,
   `compact.skillCut`, the whole numbers `limits.maxFilesPerSource` (≥ 1), `limits.maxDepth`, `compact.maxPaths` and
@@ -125,24 +128,43 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
   paths resolve with `path.win32` on every platform. `allow` beats `prefixes` only, never a name rule or an always
   path; a folder on the way to an allowed path is not denied by `prefixes` (so the walk can reach it), but its own
   files are.
-- **secrets.js**: `PATTERNS` (`[name, RegExp]`, 22 of them: `private-key`, `github-pat`, `github-fine-pat`,
-  `anthropic-key`, `openai-key` (also `sk-proj-`, `sk-svcacct-`, `sk-admin-` keys, whose body holds `-` and `_`),
-  `aws-access-key`, `slack-token`, `client-secret`, `jwt`, `google-oauth-secret`, `google-api-key`, `github-token`
-  (`gho_`, `ghu_`, `ghs_`, `ghr_`), `stripe-key`, `riot-key`, `huggingface-token`, `discord-bot-token`, `gitlab-token`,
-  `npm-token`, `pypi-token`, `sendgrid-key`, `telegram-bot-token`, `xai-key`; names are stable, since `secret_hit` rows
-  and verify output carry them; every one but `private-key` starts with a token-boundary lookbehind and has only bounded
-  repeats before its first unbounded one; `client-secret` uses the §5.6 unbounded separator run, linear because
-  prefix, separators and value share no character), `compile(extra) → patterns` (a bad user pattern is skipped; an
-  empty-matching one is kept and drops every chunk, which doctor fails),
+- **secrets.js**: `PATTERNS` (`[name, RegExp]`, 38 of them: `private-key` (PEM and OpenPGP first lines, `PRIVATE`
+  or `SECRET`), `github-pat`, `github-fine-pat`, `anthropic-key`, `openai-key` (also `sk-proj-`, `sk-svcacct-`,
+  `sk-admin-` keys, whose body holds `-` and `_`), `aws-access-key`, `slack-token`, `client-secret`, `jwt`,
+  `google-oauth-secret`, `google-api-key`, `github-token` (`gho_`, `ghu_`, `ghs_`, `ghr_`), `stripe-key`, `riot-key`,
+  `huggingface-token`, `discord-bot-token`, `gitlab-token`, `npm-token`, `pypi-token`, `sendgrid-key`,
+  `telegram-bot-token`, `xai-key`, `putty-key`, `minisign-key`, `minisign-key-b64`, `supabase-secret`,
+  `stripe-webhook-secret`, `discord-webhook` (`/api/` with an optional `v<n>/`), `slack-webhook`, `ssh2-key`,
+  `private-key-b64` (the base64 of `-----BEGIN ` at each of its three alignments, then within 64 characters that of
+  `PRIVATE KEY` or `SECRET KEY`; the cores are computed at load by `b64Cores`; no boundary, as in a bundle the key's
+  first line sits inside the base64 text), `minisign-key-line`, `age-key`, `supabase-pat`, `openrouter-key`,
+  `groq-key`, `ntfy-token`, `url-password` (from the literal `://`: user up to 64 characters, a password of 3 to 100
+  without `:`, `@` or white space that is no placeholder (`PLACEHOLDER`: placeholder words joined by `-`, `_` or `.`
+  with up to 4 digits after, runs of `x`, `*` or `.`, numbers, upper-case names, `$VAR`, `%VAR%`, `[..]`, the user
+  name again), then a host that is no `sha256:`/`sha512:` digest); names are stable, since `secret_hit` rows and
+  verify output carry them. Two token boundaries, each a single look-behind: `B` (`(?<![A-Za-z0-9_-])`, strict) for
+  the short or ambiguous prefixes (plain `sk-`, `SG.`, `tk_`, Discord and Telegram bot tokens), `L`
+  (`(?<![A-Za-z0-9])`, loose) for the distinctive ones, which may follow `-` or `_`; `openai-key` takes `L` and keeps
+  the strict rule for its plain shape by a second look-behind after the literal `sk-`. Every pattern has only bounded
+  repeats before its first unbounded one; `client-secret` uses the §5.6 unbounded separator run (spaces, tabs, quotes,
+  `:`, `=` and their URL-encoded forms, no line end), linear because prefix, separators and value share no
+  character), `compile(extra) → patterns` (a bad user pattern is skipped; an empty-matching one is kept and drops every
+  chunk, which doctor fails),
   `scan(text, patterns) → {pattern, index} | null`, `scanAll(text, patterns) → [{pattern, index}]`,
-  `keySpans(lines) → [[start, end, pattern]]` (1-based inclusive line spans of key blocks: a PEM or OpenPGP block
-  (`private-key`) from BEGIN to END, without an END line up to the last key-body line: blank, a PEM or armour header
-  (`Proc-Type`, `DEK-Info`, `Comment`, `Version`, `Hash`, `Charset`, `MessageID`), or base64; a PuTTY key (`putty-key`)
-  from its `PuTTY-User-Key-File-N:` line to `Private-MAC:`, its body being `Name:` lines and base64; a minisign or rsign
-  secret key (`minisign-key`) as its comment line and the next line that is not blank), `mayHoldKey(text)` (the cheap
-  test before keySpans). The token boundary is a single look-behind; `scan` and `scanAll` scan a text a second time
-  with each URL-encoded character, JSON or C escape and leading underscore run blanked out (same length), when it holds
-  one, so a key after `%3D`, `\n`, `\u003d` or `__` starts a token.
+  `keySpans(lines) → [[start, end, pattern]]` (1-based inclusive line spans of key blocks, Markdown blockquote markers
+  stripped from every line before any test: a PEM or OpenPGP block (`private-key`) from BEGIN to END, without an END
+  line up to the last key-body line: blank, a PEM or armour header (`Proc-Type`, `DEK-Info`, `Comment`, `Version`,
+  `Hash`, `Charset`, `MessageID`), or base64; an ssh.com key (`ssh2-key`) from `---- BEGIN SSH2` to its END line, its
+  body being RFC 4716 headers (`Comment`, `Subject`, `x-...`, a trailing backslash continuing one), base64 or blank; a
+  PuTTY key (`putty-key`) from its `PuTTY-User-Key-File-N:` line to `Private-MAC:`, its body being `Name:` lines and
+  base64; a minisign or rsign secret key (`minisign-key`) as its comment line and the next line that is not blank,
+  continued over wrapped base64 lines; a wrapped base64 value (`private-key-b64`, `minisign-key-b64`,
+  `minisign-key-line`, by the pattern its first line matches) over the lines after it that are pure base64, a line
+  under 20 characters being its last), `mayHoldKey(text)` (the cheap test before keySpans, the fixed text of every
+  block's first line). `scan` and `scanAll` scan a text a second time with each escape blanked out (same length; an
+  escaped `\n` or `\r` becomes line ends), when it holds one (`MAY_ESCAPE`): a URL-encoded character, also encoded
+  twice or more (`%253D`), quoted-printable `=3D`, `=20`, `=22`, `=27`, a JSON or C escape (`\uXXXX`, `\xXX`, `\n`,
+  `\"`, `\'`), and one to four underscores after no word character, so a key after any of them starts a token.
   `signature(patterns) → 16 hex` (sha256 of each name, source and flags; `PATTERNS` when omitted). Never returns the
   matched value.
 - **mask.js**: `makeMasker(cfg) → (text) => text` (e-mail → `[email]`, phone → `[phone]` if `mask.phone`),
@@ -218,9 +240,13 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
 - `SCHEMA` — the SQL of §5.7 plus two lookup indexes the indexer needs: `doc_sha ON doc(sha256)` and `doc_dup ON
   doc(dup_of) WHERE dup_of IS NOT NULL` (the indexer adds them to an older index that lacks them).
 - `openWrite(file)` → `DatabaseSync`; creates the folder, and the schema under `BEGIN IMMEDIATE` if missing (checked
-  again inside the lock); `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=2000`.
+  again inside the lock); `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=2000`, `secure_delete=ON`; a new
+  (empty) file gets `auto_vacuum=INCREMENTAL` first, before WAL mode writes its first page (it takes effect only then,
+  and on an existing file it would wait for the write lock), so `indexer.settle` can give freed pages back. An index
+  created before 0.1.3 keeps `auto_vacuum=NONE` (its freed pages are zeroed and reused, the file does not shrink)
+  until a `--full` rebuild.
 - `openBuild(file)` → for `--full`: deletes the file and its `-wal`, `-shm`, `-journal`, then a fresh file with the
-  schema, `journal_mode=MEMORY`, `synchronous=OFF`. The rollback journal stays in memory so no `xcue.db.new-journal`
+  schema, `auto_vacuum=INCREMENTAL`, `journal_mode=MEMORY`, `secure_delete=ON`, `synchronous=OFF`. The rollback journal stays in memory so no `xcue.db.new-journal`
   exists: a pass resumed after a takeover would otherwise delete the new holder's live journal by name at its next
   commit (that pass then fails with `disk I/O error`). Rollback still works; a build that crashes has no `built_at`
   and is discarded, and `built_at` is written by the last, one-row commit.
@@ -346,9 +372,12 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   racing post-edit) never stores the older text last; the stored size and mtime are those of the read. Copies of a doc
   that changed or went away are repaired in the same transaction: repointed to another doc with the old content, else
   the first is reindexed in its place and the others point to it. Git blobs come from one `cat-file --batch` per 500,
-  commit times from one `git log` per repo and ref. Then `df` is refreshed (df empty, more than 5% of chunks changed, or
-  `df_at` older than 24 h), the FTS segments are merged (`optimize`) when chunks were deleted since the last merge
-  (`meta.fts_deleted`, set by every chunk deletion), followed by `wal_checkpoint(TRUNCATE)`, `meta.pass_stats` and
+  commit times from one `git log` per repo and ref. Then `settle(db, indexDir, dfForce)`: the FTS segments are merged
+  (`optimize`) when chunks were deleted since the last merge (`meta.fts_deleted`, set by every chunk deletion); `df`
+  is refreshed after that merge, so a term of a removed chunk (a key a new pattern now drops) leaves `df` in the same
+  pass, and otherwise when it is due (df empty, more than 5% of chunks changed, or `df_at` older than 24 h); after a
+  merge `PRAGMA incremental_vacuum` gives the freed pages back (an index created with `auto_vacuum=INCREMENTAL`) and
+  `wal_checkpoint(TRUNCATE)` truncates the WAL (a busy reader keeps it; the next merge does it). Then `meta.pass_stats` and
   `meta.last_pass` are written, session files older than 7 days are removed (`seen.cleanup`), `index.last` is written, and the lock is released (heartbeats throughout, see the lock
   below). Keep rules (a pass does not delete these
   unseen docs, because the walk could not see all of their source): docs under a dir root that is missing (an unmounted
@@ -366,6 +395,13 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   sessionsRemoved, skipped?: 'locked', refused?: 'incomplete-walk'}`.
 - `listPass(cfg) → {files: [{source, path, kind, rel, repo?, ref?}], denied: {rule: n}, bounds, rules: {log, list,
   header}, errors}` — what a pass would read; reads no content and opens no index.
+- `forgetSource(cfg, name, opts?) → {removed, configured, purged, errors, ms} | {skipped: 'locked' | 'no-index'}` —
+  `index --forget`: under the index lock, removes every doc stored under source `name` and, when `name` is a configured
+  source, every doc `walk.sourceHolds(src, row)` gives it (under its root, its file, or its repo and ref: a
+  `sourceByName` map may have stored them under another name); copies first, then originals, 500 per transaction with
+  a heartbeat between, each through `removeDocIn` (a copy in another source is repointed or reindexed in its place);
+  drops `name` from `meta.secrets_rescan`; then `settle` (merge, df refresh, freed pages, WAL). For a source whose
+  folder is gone for good, which a pass keeps (`walk.missingRoot`) and `--full` refuses to drop.
 - `indexPath(db, cfg, abs, ctx?) → 'indexed' | 'unchanged' | 'copy' | 'removed' | 'skipped'` — one file by absolute path
   (via `walk.resolveFile`, which gives the walk's spelling) on a write connection; removes the doc when the file is gone
   or no longer belongs to a source (on win32 a path that is no longer a file is also looked up `COLLATE NOCASE`, so a
@@ -452,7 +488,9 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   (`chunk.decodeText`; git: `git cat-file blob <ref>:<rel>` with git.js's env and cwd): `heading` is the trail at
   `hit.start`, else of the first heading inside the range (empty for non-prose files); `snippet` starts at the first
   line holding a query form (whole token, else by stem), at most 600 characters, whitespace collapsed, masked with
-  `mask.makeMasker(cfg)` before cutting. Empty strings when the doc is unreadable. The live text is scanned before
+  `mask.makeMasker(cfg)` before cutting. Empty strings when the doc is unreadable, and when a file doc now has more
+  than one name (`walk.hardLinked` on the open file: it may now hold another file's text, which a pass would not
+  read). The live text is scanned before
   anything is printed, since it can differ from what was indexed (a write that kept size and mtime, a refresh blocked
   by a busy DB or a `--full`, a moved git ref): the secret patterns plus `secrets.extra` over the hit's whole line
   range, and any private-key block overlapping it (`secrets.keySpans`). A hit with a secret gets the snippet
@@ -467,7 +505,11 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
 
 - `pointer.display(hit, cwd) → 'path:first-last'` (relative to `cwd` when under it, else absolute; git:
   `<absolute repo>@<ref>:<relpath>:<first>-<last>`; the path part through `pointer.quote`: a character in `UNSAFE`
-  (C0 and C1 controls, DEL, U+2028/2029, bidi and zero-width characters) becomes `\uXXXX`, and a path that holds
+  (the general categories Cc, Cf, Zl, Zp, Co, Cs and Cn: controls, DEL, line and paragraph separators, format
+  characters such as bidi controls, zero-width characters, ZWJ and ZWNJ, U+00AD, U+180E and the tag characters
+  U+E0000 to U+E007F, private-use, surrogate and unassigned code points; plus the Hangul fillers U+115F, U+1160,
+  U+3164, U+FFA0 and the variation selectors U+FE00 to U+FE0F and U+E0100 to U+E01EF) becomes `\uXXXX`, or
+  `\u{XXXXX}` above U+FFFF (`pointer.escape`), and a path that holds
   anything outside letters, marks, digits and `._/\:@~+,=#%()[]{}-` goes in a Markdown code span). `pointer.key(hit) → display(hit, '')`, the seen-set key: the
   location without the cwd (the stored absolute path, or `repo@ref:relpath`, plus `:first-last`), so a `cd` in the
   session does not make a pointer new again. `pointer.docDisplay(abs, cwd)` (Windows path rules when either path is a
@@ -521,8 +563,9 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   session only, so keys of the same prompt differ between sessions and no precomputed table matches them),
   `seen.isRepeat(state, key)`, `seen.addPrompt(state, key)` (at most
   `MAX_PROMPTS` = 2,000 per epoch, the oldest dropped first), `seen.cleanup(indexDir, maxAgeMs = 7 days) → removed` (by
-  file age; only names this module writes, `<id>.json` and its `.tmp` files, and a `.json` only when it parses as a
-  session state of its own name; nothing under `XCUE_DRY`). Also exported: `MAX_AGE_MS`, `MAX_PROMPTS`, `sanitize`,
+  file age; only names this module writes, `<id>.json` and its `.tmp` files, and only when their content is its own:
+  a `.json` that parses as a session state of its own name, a `.tmp` that is empty, a prefix of `{"v":1,"session":"`,
+  or starts `{"v":1,"session":"<id>"` for the id its name names; nothing under `XCUE_DRY`). Also exported: `MAX_AGE_MS`, `MAX_PROMPTS`, `sanitize`,
   `sessionsDir`, `fileFor`, `fresh`.
 -  `transcript.scan(file, state, {cwd, home, configDir, budgetMs, firstBytes, readBytes, keep}) → {start, offset, bytes,
   parsed, touches, skills, skipped, stopped: 'eof' | 'budget' | 'missing'}` — incremental from `state.offset` (reset to
@@ -535,7 +578,7 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   candidate, §2.2); on win32 that path is matched without letter case and its time moves under the spelling it was read
   with. `Skill` names go into `state.skills` (path resolved to `<configDir>/skills/<name>/SKILL.md`, configDir being
   `opts.configDir`, else `$CLAUDE_CONFIG_DIR`, else `<home>/.claude`, before `<cwd>/.claude/skills/<name>/SKILL.md`: on
-  a name clash Claude Code 2.1.334 loads the personal skill; not recorded when neither exists; names with `:` or path
+  a name clash Claude Code 2.1.335 loads the personal skill; not recorded when neither exists; names with `:` or path
   separators are skipped; the resolved path is also touched). The time of a touch is the timestamp of the line holding
   the matching `tool_result` (a result with `is_error: true` records nothing); a `tool_use` still waiting for its result
   rewinds the offset to its line, unless it is at the scan's start, when its own time is used. Times only go up. Lines
@@ -547,7 +590,8 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   and the eval sets passed in `always` are denied; the root's real spelling through `walk.checkerFor`), and, as the
   walk and `resolveInDir` refuse links, reached through no link or junction below the root: the path's `realSpelling`
   must equal the root's real spelling joined with rel (compared with `normPath` on win32, exactly elsewhere), so a link
-  to `~/.claude` under the root or a session folder linked into memory is refused. A root that is itself a link keeps
+  to `~/.claude` under the root or a session folder linked into memory is refused. A file with more than one name
+  (`walk.hardLinked`) is refused too, as the walk refuses it. A root that is itself a link keeps
   nothing; a file source that is a link neither. A path that does not exist yet is compared below its deepest existing
   folder. Windows rules (no letter case, either separator, drive letters, UNC) on win32 or for Windows-shaped paths.
   One realpath per source root on first use and one per path the lexical rules keep; each path is decided once and
@@ -601,7 +645,7 @@ records is `Math.round(performance.now())`, Node's start included.
   holds even if the hook is stopped at its timeout later); changed items are touched `'file'` docs in the index (doc
   paths read once; on win32 matched lower-cased, a doc touched under several spellings counting its latest touch) whose
   current mtime is later than touch + 1 s and not already reported at that mtime, newest first; cut items are loaded
-  skills whose kept copy Claude Code cuts (2.1.334: the copy is `Base directory for this skill: <dir>\n\n` plus SKILL.md
+  skills whose kept copy Claude Code cuts (2.1.335: the copy is `Base directory for this skill: <dir>\n\n` plus SKILL.md
   after a BOM and the front matter, CRs kept, cut when `Math.round(length / 4) > compact.skillCutChars / 4` to its first
   `skillCutChars − 100` characters), from the line holding the file character 200 before the cut to the last line,
   newest load first, none for a path already changed. Not modelled: the 25,000-token budget across all loaded skills,
@@ -621,7 +665,7 @@ records is `Math.round(performance.now())`, Node's start included.
 
 ## CLI (scripts/xcue.js)
 
-`init [--force]`, `index [--changed|--full|--list] [--limit-files N] [--quiet]`, `find <words> [--exact] [-k N] [--since
+`init [--force]`, `index [--changed|--full|--list|--forget <source>] [--limit-files N] [--quiet]`, `find <words> [--exact] [-k N] [--since
 YYYY-MM-DD] [--path part] [--source name] [--json]`, `doctor [--names]`, `verify`, `stats [--days N]`,
 `miss "<question>" <path:lines> "<how found>"`, `eval [<file>] [--misses] [--prompts <file> [--before-prompt]] [--json]`
 (a file, or at least one of the flags; `--before-prompt` without `--prompts` is a usage error). Options are strict (an
@@ -634,12 +678,19 @@ a pass with errors), 2 on usage errors. Details:
   `claude --version` also runs with `cwd` = Node's folder.
 - `init` with an existing config prints `config exists: <path> (use --force to overwrite)` and exits 0.
 - `index`: one summary line (`--quiet` prints nothing), then one `walk bound hit: <walk.boundText>` line per bound; a
-  pass skipped because another holds the lock exits 0. `--changed`, `--full` and `--list` are mutually exclusive;
-  `--full` with `--limit-files` is a usage error. A `--full` summary ends `new index swapped in`,
+  pass skipped because another holds the lock exits 0. `--changed`, `--full`, `--list` and `--forget` are mutually
+  exclusive; `--full` or `--forget` with `--limit-files` is a usage error. `--list` prints each path through
+  `pointer.quote`. `--forget <source>` (`indexer.forgetSource`) prints `xcue index: forgot N docs of source "<name>"`,
+  with `; their text is merged out` when chunks were merged out, and, for a source still in the config, a line saying a
+  pass reads its folder again once it exists; exit 1 when the name is neither configured nor stored in the index, when
+  there is no index, or when another pass holds the lock. A `--full` summary ends `new index swapped in`,
   `new index kept as xcue.db.new` (the swap failed) or `old index kept` (refused: the walk could not see docs the index
   holds; its errors exit 1).
 - `find --json` prints `{hits: [{rank, pointer, path, kind, repo, ref, relpath, source, start, end, score, date,
-  toolDate, superseded, heading, snippet}], note}`; text mode ends with the note line; `no hits` exits 0.
+  toolDate, superseded, heading, snippet}], note}`; text mode ends with the note line; `no hits` exits 0. `heading` and
+  `snippet` go through `pointer.escape` line by line (after masking), in both modes, so a file's control, format, bidi,
+  tag or other invisible characters print as `\uXXXX` or `\u{XXXXX}`. `verify` prints git docs through
+  `pointer.quote` and a read error through the same escape.
 - `doctor`: status words `ok`, `warn`, `FAIL`, `--` and `info` (worth knowing; counted as neither a problem nor a
   warning). Order: runtime (node, sqlite, fts5), the config line, then each `cfg.warnings` entry as a `warn` line
   (never FAIL; a missing field is fine), scopes; per source an `ok` line, or `warn` when it is missing, when a dir root
@@ -648,9 +699,14 @@ a pass with errors), 2 on usage errors. Details:
   (configured or real spelling) falls under an always-denied path (naming it), or when it is a non-recursive dir
   source at a Claude Code projects folder or a project folder in it (it reads nothing); a source without a problem at
   or above a projects folder gets a second, `--` line saying only the memory folders below it are indexed (naming
-  every projects folder it holds, `$CLAUDE_CONFIG_DIR`'s first); after the sources, an `info` line when a projects
+  every projects folder it holds, `$CLAUDE_CONFIG_DIR`'s first; when the source is at or above the config folder that
+  holds the projects folder, the line adds that the `*.md` files directly in it and its skills, agents, commands,
+  rules and output-styles folders are indexed, and nothing else); after the sources, an `info` line when a projects
   folder recorded in `claude-projects.json` is not one this process's environment names (a shell or scheduled run
-  without Claude Code's `CLAUDE_CONFIG_DIR`; the folder stays denied all the same); then the index lines; then the
+  without Claude Code's `CLAUDE_CONFIG_DIR`; the folder stays denied all the same); then the index lines, and a `warn`
+  line per source whose folder is missing (a dir root, a file source's folder, a git repo) while the index keeps docs
+  of it (by stored source name or `walk.sourceHolds`), with the count and the `xcue index --forget <name>` command;
+  then the
   index lock (`ok index lock: free, no pass running`, `ok index lock: held by pid N[ on <host>] since <ISO> (x ago),
   last heartbeat N s ago`, or `warn index lock: stale, <no heartbeat for over 10 min | its process is gone | its pid
   now belongs to another process | unreadable for over 60 s>: ..., last heartbeat ...; the next pass replaces it`);
@@ -661,7 +717,7 @@ a pass with errors), 2 on usage errors. Details:
   indexer's attribution (headers first, then the first matching record rule; a record rule with no file is `warn`, a
   headers glob with none is `--`); a `secrets.extra` pattern that is invalid, matches the empty string or is not linear
   on 1 MB is FAIL; the skill cut line names the 100-character marker, is `ok` when the installed Claude Code is
-  2.1.334, `info` (re-check `compact.skillCutChars`) for another version and `--` when none is found; with
+  2.1.335, `info` (re-check `compact.skillCutChars`) for another version and `--` when none is found; with
   `XCUE_DOCTOR_CLAUDE=off` no claude process starts: the line is `--` and an `info` line says the version check was
   skipped. Without a config (missing or unparsable) it still checks the logs under the default `XCUE_HOME`, prints a
   `--` line naming the skipped checks, ends with the `N problems, M warnings` summary and exits 1.

@@ -124,7 +124,7 @@ test('win32: one doc touched under two letter cases counts its latest touch', ()
 
 // ---- the skill cut as Claude Code makes it (compact-2) ----
 
-// Claude Code 2.1.334 keeps, after a compaction, the text the skill was invoked with:
+// Claude Code 2.1.335 keeps, after a compaction, the text the skill was invoked with:
 // 'Base directory for this skill: <dir>\n\n' plus SKILL.md after a leading BOM and the front matter, CRs kept.
 // When Math.round(length / 4) is over 5,000 tokens it keeps the first 19,900 characters and a 100-character marker.
 function harnessCut(file, cap = 20000) {

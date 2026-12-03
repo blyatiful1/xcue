@@ -317,6 +317,20 @@ function missingRoot(cfg, p) {
   return false;
 }
 
+// True when a stored doc row came from src: a file under a dir source's root, a file source's file, or a blob of a git
+// source's repo and ref. Used by index --forget, which must also find the docs a sourceByName map renamed.
+function sourceHolds(src, row) {
+  if (!src || !row) return false;
+  if (src.kind === 'git') {
+    return row.kind === 'git' && !!src.repo && samePath(path.resolve(row.repo), path.resolve(src.repo))
+      && row.ref === (src.ref || 'HEAD');
+  }
+  if (row.kind === 'git' || typeof row.path !== 'string') return false;
+  if (src.kind === 'dir') return !!src.root && isUnder(row.path, src.root);
+  if (src.kind === 'file') return !!src.path && samePath(path.resolve(row.path), path.resolve(src.path));
+  return false;
+}
+
 // One line for a stats.bounds entry, as the log, index and doctor show it.
 function boundText(b) {
   if (b && b.kind === 'unreadable') return `source "${b.source}" could not read ${b.at} (${b.code || 'error'})`;
@@ -325,4 +339,5 @@ function boundText(b) {
 
 module.exports = {
   walkSources, resolveFile, effectiveSource, headerFlag, boundText, checkerFor, fileDenied, missingRoot, hardLinked,
+  sourceHolds,
 };
