@@ -79,6 +79,18 @@ function skillPath(name, ctx) {
   return found;
 }
 
+function isWinPath(p) {
+  return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]/.test(p);
+}
+
+// A drive-letter or UNC path, or a relative path read in a session whose cwd is one, resolves with Windows rules on
+// every platform, as config.resolvePath does: on Windows that is path.resolve itself, elsewhere it keeps a Windows
+// transcript readable (and testable).
+function resolveIn(cwd, p) {
+  if (isWinPath(p) || (isWinPath(cwd) && !p.startsWith('/'))) return path.win32.resolve(cwd, p);
+  return path.resolve(cwd, p);
+}
+
 function targetOf(block, ctx) {
   const input = block.input && typeof block.input === 'object' ? block.input : null;
   if (!input) return null;
@@ -86,7 +98,7 @@ function targetOf(block, ctx) {
   if (key) {
     const p = input[key];
     if (typeof p !== 'string' || !p) return null;
-    const file = path.resolve(ctx.cwd, p);
+    const file = resolveIn(ctx.cwd, p);
     return WRITES.has(block.name) ? { file, write: true } : { file };
   }
   if (block.name === 'Skill') {
@@ -123,8 +135,9 @@ function record(ctx, t, ms) {
   if (!Number.isFinite(ms)) return;
   const { state, stats } = ctx;
   if (t.file) {
-    // A write only moves the time of a path read before, under the spelling it was read with.
-    const key = t.write ? touchedKey(ctx, t.file) : t.file;
+    // A write only moves the time of a path read before, under the spelling it was read with. A read is kept only
+    // when its path can be an indexed doc (opts.keep), so a denied path is never stored.
+    const key = t.write ? touchedKey(ctx, t.file) : ctx.keep && !ctx.keep(t.file) ? null : t.file;
     if (!key) return;
     touch(ctx, key, ms);
     stats.touches++;
@@ -209,18 +222,134 @@ function nonNeg(v, dflt) {
   return Number.isFinite(v) && v >= 0 ? v : dflt;
 }
 
+// Paths below a dir source's root with "/" separators, or null when file is not below root. Windows rules (no letter
+// case, either separator) on win32 or for Windows paths, as the walk applies them there.
+function relBelow(file, root) {
+  const win = process.platform === 'win32' || isWinPath(file) || isWinPath(root);
+  const P = win ? path.win32 : path.posix;
+  const rel = P.relative(root, file);
+  // Only a ".." segment leads out, so "..plan.md" is inside, as in config.isUnder.
+  if (!rel || rel === '..' || rel.startsWith('..' + P.sep) || P.isAbsolute(rel)) return null;
+  return win ? rel.replace(/\\/g, '/') : rel;
+}
+
+function sameFile(a, b) {
+  const win = process.platform === 'win32' || isWinPath(a) || isWinPath(b);
+  return win ? path.win32.resolve(a).toLowerCase() === path.win32.resolve(b).toLowerCase() : a === b;
+}
+
+// Whether the walk takes rel in a dir source by its folders and globs (recursive, includeDirs, include, headers).
+function inDirSource(src, rel) {
+  const { headerFlag } = require('./walk');
+  const { matchRel } = require('./deny');
+  const parts = rel.split('/');
+  if (parts.length > 1) {
+    if (!src.recursive) return false;
+    const dirs = Array.isArray(src.includeDirs) ? src.includeDirs : [];
+    if (dirs.length && !dirs.some((g) => matchRel(g, parts[0]))) return false;
+  }
+  return headerFlag(src, rel) !== null;
+}
+
+function isLink(p) {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// Whether two real spellings name the same path: letter case and the other Windows spellings folded on win32, exact
+// elsewhere, where two names differing in case are two files (one may be a link to the other).
+function sameReal(a, b) {
+  const { normPath } = require('./deny');
+  return process.platform === 'win32' ? normPath(a) === normPath(b) : path.normalize(a) === path.normalize(b);
+}
+
+// keep(abs) for scan: true when a pass could index the path, that is when it lies in a dir or file source as the walk
+// takes it and the walk's deny rules allow it (git sources are read at a ref, never from these paths). Only such a
+// path can be a changed doc, so a session file keeps no other path: none that is denied, and touched stays bounded
+// by the sources. opts.always: the paths the indexer also denies always (the eval question sets).
+// As in the walk, a source root or file is also checked by its real spelling (a link or junction in a parent folder,
+// an 8.3 name): one realpath per source, made on first use. And as the walk and resolveFile, it never takes a path
+// that passes through a link or junction below the root (a link to ~/.claude under the root, a session folder linked
+// into memory): the path's real spelling must be the root's real spelling followed by rel. That costs one realpath
+// per Read path the lexical rules keep, once per scan; a path that does not exist yet is compared below its deepest
+// existing folder, and the rest of it by the lexical rules.
+function keeper(cfg, opts = {}) {
+  const walk = require('./walk');
+  const { makeDeny, realSpelling } = require('./deny');
+  const deny = makeDeny(cfg, { always: opts.always });
+  const sources = ((cfg && cfg.sources) || []).filter((s) => s && (s.kind === 'dir' || s.kind === 'file'));
+  const cache = new Map();
+  const checks = new Map();
+  const roots = new Map();
+  // A root that is not absolute on this platform (a Windows path read on Linux) has no real spelling here.
+  const checkOf = (root) => {
+    if (!checks.has(root)) {
+      checks.set(root, path.isAbsolute(root) ? walk.checkerFor(deny, root) : (a, r, d) => deny.check(a, r, d));
+    }
+    return checks.get(root);
+  };
+  // {link, real} per root: a root that is itself a link is never walked; real is null when it has no real spelling
+  // here (missing, or a Windows path read on Linux), and then the lexical rules decide.
+  const rootOf = (root) => {
+    if (!roots.has(root)) {
+      const here = path.isAbsolute(root);
+      roots.set(root, { link: here && isLink(root), real: here && fs.existsSync(root) ? realSpelling(root) : null });
+    }
+    return roots.get(root);
+  };
+  const noLinkBelow = (root, abs, rel) => {
+    const r = rootOf(root);
+    if (r.link) return false;
+    if (!r.real || !path.isAbsolute(abs)) return true;
+    const real = realSpelling(abs);
+    return !real || sameReal(real, path.join(r.real, ...rel.split('/')));
+  };
+  const decide = (abs) => {
+    for (const src of sources) {
+      if (src.kind === 'file') {
+        if (!sameFile(abs, src.path)) continue;
+        // A file source that is itself a link is never read (walk counts it as 'symlink').
+        if (path.isAbsolute(src.path)) return !isLink(src.path) && !walk.fileDenied(deny, src.path);
+        return deny.check(src.path, path.win32.basename(src.path), false) === null;
+      }
+      const rel = relBelow(abs, src.root);
+      if (rel === null || !inDirSource(src, rel) || checkOf(src.root)(abs, rel, false) !== null) continue;
+      if (noLinkBelow(src.root, abs, rel)) return true;
+    }
+    return false;
+  };
+  return (abs) => {
+    if (typeof abs !== 'string' || !abs) return false;
+    if (!cache.has(abs)) cache.set(abs, decide(abs));
+    return cache.get(abs);
+  };
+}
+
+// Paths kept from an older state file (or a config since narrowed) that keep refuses are dropped; skill files stay.
+function prune(state, keep) {
+  const skillFiles = new Set(Object.values(state.skills).map((s) => s && s.path));
+  for (const k of Object.keys(state.touched)) if (!skillFiles.has(k) && !keep(k)) delete state.touched[k];
+}
+
 // Scan file from state.offset and record into state.touched ({abs: ms}) and state.skills ({name: {path, ms}}).
-// opts: {cwd, home, configDir, budgetMs, firstBytes, readBytes}; only cwd is normally given. Returns
-// {start, offset, bytes, parsed, touches, skills, stopped: 'eof' | 'budget' | 'missing'}.
+// opts: {cwd, home, configDir, budgetMs, firstBytes, readBytes, keep}; cwd and keep are normally given (keep: see
+// keeper). A first scan (from offset 0) of a file over firstBytes starts that many bytes before its end, within the
+// hook's 5 s timeout; state.scanSkipped keeps how many bytes it never read. Returns {start, offset, bytes, parsed,
+// touches, skills, skipped, stopped: 'eof' | 'budget' | 'missing'}.
 function scan(file, state, opts = {}) {
   const t0 = Date.now();
   const firstBytes = Math.max(1, nonNeg(opts.firstBytes, FIRST_BYTES));
   const readBytes = Math.max(1, nonNeg(opts.readBytes, READ_BYTES));
   if (!state.touched || typeof state.touched !== 'object') state.touched = {};
   if (!state.skills || typeof state.skills !== 'object') state.skills = {};
-  const stats = { start: 0, offset: 0, bytes: 0, parsed: 0, touches: 0, skills: 0, stopped: 'eof' };
+  const keep = typeof opts.keep === 'function' ? opts.keep : null;
+  if (keep) prune(state, keep);
+  const stats = { start: 0, offset: 0, bytes: 0, parsed: 0, touches: 0, skills: 0, skipped: 0, stopped: 'eof' };
   const ctx = {
-    state, stats, pending: new Map(), skillPaths: new Map(), folded: null,
+    state, stats, pending: new Map(), skillPaths: new Map(), folded: null, keep,
     cwd: opts.cwd || process.cwd(),
     configDir: opts.configDir || process.env.CLAUDE_CONFIG_DIR || path.join(opts.home || os.homedir(), '.claude'),
     deadline: t0 + nonNeg(opts.budgetMs, BUDGET_MS),
@@ -238,14 +367,19 @@ function scan(file, state, opts = {}) {
   try {
     const size = fs.fstatSync(fd).size;
     if (offset > size) offset = 0;
-    const from = offset === 0 && size > firstBytes ? size - firstBytes : offset;
+    // A first scan (a new or a shrunk file) of a long transcript reads only its end; how much it skipped is kept, so
+    // the compact record can show that reads before it are not candidates.
+    const first = offset === 0;
+    const from = first && size > firstBytes ? size - firstBytes : offset;
     const start = lineStartFrom(fd, from, size);
     if (start === -1) {
       // No complete line after `from` yet: resume there next time.
       state.offset = stats.start = stats.offset = from;
+      if (first) state.scanSkipped = stats.skipped = from;
       return stats;
     }
     stats.start = start;
+    if (first) state.scanSkipped = stats.skipped = start;
     let pos = start;
     let want = readBytes;
     let buf = Buffer.allocUnsafe(Math.max(1, Math.min(readBytes, size - start)));
@@ -283,4 +417,4 @@ function scan(file, state, opts = {}) {
   }
 }
 
-module.exports = { FIRST_BYTES, BUDGET_MS, scan, skillName };
+module.exports = { FIRST_BYTES, BUDGET_MS, scan, skillName, keeper };

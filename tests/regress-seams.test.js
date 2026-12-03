@@ -18,6 +18,7 @@ const indexer = require('../scripts/lib/indexer');
 const query = require('../scripts/lib/query');
 const walk = require('../scripts/lib/walk');
 const xeval = require('../scripts/lib/eval');
+const { native, rx, rmTree } = require('./portable');
 
 const ROOT = path.join(__dirname, '..');
 const CLI = path.join(ROOT, 'scripts', 'xcue.js');
@@ -64,7 +65,10 @@ function setup(t, raw = {}) {
     try { return fs.readFileSync(path.join(home, 'logs', 'xcue.log'), 'utf8'); } catch { return ''; }
   };
   env.run = (args) => {
-    const childEnv = { ...process.env, XCUE_HOME: home, HOME: user, USERPROFILE: user, TZ: 'UTC' };
+    // XCUE_DOCTOR_CLAUDE=off: a doctor run here starts no claude process (owner finding 7).
+    const childEnv = {
+      ...process.env, XCUE_HOME: home, HOME: user, USERPROFILE: user, TZ: 'UTC', XCUE_DOCTOR_CLAUDE: 'off',
+    };
     for (const k of ['XCUE', 'XCUE_DRY', 'NODE_TEST_CONTEXT', 'CLAUDE_CONFIG_DIR']) delete childEnv[k];
     const r = childProcess.spawnSync(process.execPath, ['--no-warnings', CLI, ...args], {
       cwd: base, env: childEnv, encoding: 'utf8', timeout: 60000,
@@ -74,7 +78,7 @@ function setup(t, raw = {}) {
   t.after(() => {
     if (prevHome === undefined) delete process.env.XCUE_HOME;
     else process.env.XCUE_HOME = prevHome;
-    fs.rmSync(base, { recursive: true, force: true });
+    rmTree(base);
   });
   return env;
 }
@@ -214,7 +218,9 @@ test('index-2: verify reports a stored range inside the body of a private-key bl
   fs.writeFileSync(f, ['-----BEGIN RSA PRIVATE KEY-----', ...body, '-----END RSA PRIVATE KEY-----'].join('\n') + '\n');
   const v = e.run(['verify']);
   assert.equal(v.code, 1, v.out + v.err);
-  assert.match(v.out, new RegExp(`^secret  notes/KEYS\\.md:${inner.s}-${inner.e}  line ${inner.s}  pattern private-key$`, 'm'));
+  // A file pointer has this platform's separators (notes\KEYS.md on Windows).
+  const keys = rx(native('notes/KEYS.md'));
+  assert.match(v.out, new RegExp(`^secret  ${keys}:${inner.s}-${inner.e}  line ${inner.s}  pattern private-key$`, 'm'));
 });
 
 test('index-4, walk-1, compact-2: doctor fails an empty-matching pattern and names a subfolder git source', (t) => {
@@ -375,7 +381,7 @@ test('seams-4: on Windows a path in another letter case reaches the walk\'s doc 
 test('skill cut: a leading BOM is not part of the kept copy when no front matter follows', (t) => {
   const { skillCuts } = require('../scripts/hook-session-start.js');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xcue-seams-skill-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmTree(dir));
   const file = path.join(dir, 'ops', 'SKILL.md');
   fs.mkdirSync(path.dirname(file));
   const cfg = config.normalize({}, dir);

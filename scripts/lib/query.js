@@ -19,6 +19,7 @@ const MAX_FORMS = 32;
 const MIN_RARE_DF = 20;
 const REFRESH_MAX_BYTES = 1024 * 1024;
 const REFRESH_BUSY_MS = 50;
+const REFRESH_ROUNDS = 3;
 const FIND_K = 8;
 const SNIPPET_CHARS = 600;
 const TYPO_MIN_LETTERS = 5;
@@ -288,8 +289,8 @@ function search(db, cfg, text, opts = {}) {
 
 // ---- query-time freshness (section 5.8, item 3) ----
 
-// Paths among the hits whose file changed since indexing (under 1 MB) or is gone.
-function staleFiles(hits) {
+// Paths among the hits whose file changed since indexing (under maxBytes) or is gone.
+function staleFiles(hits, maxBytes) {
   const out = [];
   for (const h of hits) {
     if (h.kind !== 'file' || !h.path) continue;
@@ -305,7 +306,7 @@ function staleFiles(hits) {
       continue;
     }
     const changed = st.size !== h.size || !(Math.abs(Math.round(st.mtimeMs) - Number(h.mtimeMs)) <= 1);
-    if (changed && st.size < REFRESH_MAX_BYTES) out.push(h.path);
+    if (changed && st.size < maxBytes) out.push(h.path);
   }
   return out;
 }
@@ -320,9 +321,10 @@ function pend(cfg, indexer, paths) {
   }
 }
 
-// Reindexes or removes stale hits inline. true when the index changed, so the search should run again.
-function refresh(cfg, hits) {
-  const todo = staleFiles(hits);
+// Reindexes or removes stale hits inline. true when the index changed, so the search should run again. maxBytes: the
+// largest changed file reindexed inline (default: any size).
+function refresh(cfg, hits, maxBytes = Infinity) {
+  const todo = staleFiles(hits, maxBytes);
   if (!todo.length) return false;
   const indexer = require('./indexer');
   // A --full build is about to swap its own file in; writes to xcue.db now would be lost.
@@ -351,16 +353,26 @@ function refresh(cfg, hits) {
 
 // opts as search, plus fresh (false: no freshness check) and shown(res) → the hits the caller will show, whose files
 // are the ones checked (default: the first k). The prompt hook passes its seen-set and epoch-cap choice.
+// A refresh can move other hits into the shown ones, so they are checked in turn, for a few rounds. find reindexes a
+// changed file of any size, since it prints the file's text; the hook, which prints only pointers within a latency
+// budget, only files under 1 MB.
 function run(cfg, text, opts = {}) {
   const mode = opts.mode === 'hook' ? 'hook' : 'find';
   const db = store.openRead(store.dbPath(cfg));
   if (!db) return { ...emptyResult(mode), silent: 'no-index' };
   try {
     let res = search(db, cfg, text, opts);
-    if (opts.fresh !== false && !log.isDry() && res.hits.length) {
-      const k = Number.isInteger(opts.k) && opts.k > 0 ? opts.k : mode === 'hook' ? hookOpts(cfg).k : FIND_K;
+    if (opts.fresh === false || log.isDry()) return res;
+    const k = Number.isInteger(opts.k) && opts.k > 0 ? opts.k : mode === 'hook' ? hookOpts(cfg).k : FIND_K;
+    const maxBytes = mode === 'hook' ? REFRESH_MAX_BYTES : Infinity;
+    const checked = new Set();
+    for (let round = 0; round < REFRESH_ROUNDS && res.hits.length; round++) {
       const top = typeof opts.shown === 'function' ? opts.shown(res) : res.hits.slice(0, k);
-      if (Array.isArray(top) && top.length && refresh(cfg, top)) res = search(db, cfg, text, opts);
+      const todo = Array.isArray(top) ? top.filter((h) => h && !checked.has(h.path)) : [];
+      if (!todo.length) break;
+      for (const h of todo) checked.add(h.path);
+      if (!refresh(cfg, todo, maxBytes)) break;
+      res = search(db, cfg, text, opts);
     }
     return res;
   } finally {
@@ -444,7 +456,19 @@ function firstFormLine(range, forms) {
   return 0;
 }
 
-// {heading, snippet}: both read live from the file, e-mails masked, whitespace runs collapsed.
+// The live text can differ from what was indexed and scanned: a write that kept size and time, a stale hit the index
+// could not refresh (busy, a --full build), a git ref that moved. So it is scanned again before it is shown, as the
+// indexer scans a chunk: the secret patterns, and a private-key block over the range. A range with a secret is
+// withheld; the hit stays listed by path and lines.
+function secretInRange(text, lines, start, end, patterns) {
+  const secrets = require('./secrets');
+  if (secrets.scan(lines.slice(start - 1, end).join('\n'), patterns)) return true;
+  // Most docs hold no key block; only those pay for the walk over every line.
+  if (!text.includes('PRIVATE KEY-----')) return false;
+  return secrets.keySpans(lines).some(([s, e]) => start <= e && end >= s);
+}
+
+// {heading, snippet}: both read live from the file, scanned for secrets, e-mails masked, whitespace runs collapsed.
 function snippet(hit, forms, cfg) {
   const text = hit ? readDoc(hit) : null;
   if (text === null) return { heading: '', snippet: '' };
@@ -452,9 +476,17 @@ function snippet(hit, forms, cfg) {
   const start = Math.max(1, Math.trunc(Number(hit.start)) || 1);
   const end = Math.min(lines.length, Math.max(start, Math.trunc(Number(hit.end)) || start));
   if (start > lines.length) return { heading: '', snippet: '' };
+  // Loaded here, not at the top: only find prints text, and the prompt hook should not pay for compiling the patterns.
+  const secrets = require('./secrets');
+  const patterns = secrets.compile(cfg && cfg.secrets && cfg.secrets.extra);
   const mask = makeMasker(cfg);
   const name = hit.kind === 'git' ? hit.relpath : hit.path;
-  const heading = PROSE.test(String(name || '')) ? collapse(mask(headingTrail(lines, start, end))) : '';
+  // The trail is made of heading lines at or before the range, which the range scan does not cover.
+  const trail = PROSE.test(String(name || '')) ? headingTrail(lines, start, end) : '';
+  const heading = secrets.scan(trail, patterns) ? '[heading withheld: secret]' : collapse(mask(trail));
+  if (secretInRange(text, lines, start, end, patterns)) {
+    return { heading, snippet: `[snippet withheld: secret in lines ${start}-${end}]` };
+  }
   const range = lines.slice(start - 1, end);
   const parts = [];
   let size = 0;

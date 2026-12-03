@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 const { execFileSync, spawnSync } = require('child_process');
 
 const config = require('../scripts/lib/config');
@@ -57,7 +58,7 @@ function setup(t, raw = {}) {
     const db = store.openWrite(env.dbFile);
     try { db.prepare(sql).run(...args); } finally { db.close(); }
   };
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.after(() => rmTree(base));
   return env;
 }
 
@@ -456,7 +457,7 @@ test('reindexOrPend: inline reindex, pending when busy or during a build', (t) =
   }
 });
 
-test('lock: acquire, refuse while held, stale after 2 h or a dead pid; lastPassMs', (t) => {
+test('lock: acquire, refuse while held, stale after 10 min without a heartbeat or a dead pid; lastPassMs', (t) => {
   const e = setup(t);
   const dir = e.cfg.indexDir;
   const lockFile = path.join(dir, 'index.lock');
@@ -477,8 +478,12 @@ test('lock: acquire, refuse while held, stale after 2 h or a dead pid; lastPassM
   assert.equal(indexer.acquireLock(dir), true);
   indexer.releaseLock(dir);
 
+  // The mtime is the heartbeat: a pass started 3 h ago that still beats holds the lock; one silent for over 10 min
+  // does not, whatever its pid.
   const old = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
   fs.writeFileSync(lockFile, JSON.stringify({ pid: process.ppid, started: old }));
+  assert.equal(indexer.lockHeld(dir), true);
+  setMtime(lockFile, Date.now() - indexer.LOCK_STALE_MS - 1000);
   assert.equal(indexer.lockHeld(dir), false);
 
   // Another live process's lock is never released by this one.

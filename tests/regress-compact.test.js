@@ -15,6 +15,7 @@ const store = require('../scripts/lib/store');
 const seen = require('../scripts/lib/seen');
 const transcript = require('../scripts/lib/transcript');
 const hook = require('../scripts/hook-session-start');
+const { requireOption, killedHard, rmTree } = require('./portable');
 
 const START = path.join(__dirname, '..', 'scripts', 'hook-session-start.js');
 const ENV_KEYS = ['XCUE_HOME', 'XCUE_DRY', 'XCUE', 'HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR'];
@@ -35,14 +36,17 @@ beforeEach(() => {
   fs.mkdirSync(process.env.XCUE_HOME);
   cwd = path.join(base, 'proj');
   fs.mkdirSync(cwd);
-  fs.writeFileSync(path.join(process.env.XCUE_HOME, 'config.json'),
-    JSON.stringify({ indexDir: path.join(process.env.XCUE_HOME, 'index'), scopes: [cwd] }));
+  // The notes source holds the docs these tests index: a compaction scan keeps only paths a pass could index.
+  fs.writeFileSync(path.join(process.env.XCUE_HOME, 'config.json'), JSON.stringify({
+    indexDir: path.join(process.env.XCUE_HOME, 'index'), scopes: [cwd],
+    sources: [{ name: 'notes', kind: 'dir', root: path.join(base, 'notes'), recursive: true }],
+  }));
   cfg = config.load();
 });
 
 afterEach(() => {
   for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
-  fs.rmSync(base, { recursive: true, force: true });
+  rmTree(base);
 });
 
 function withPlatform(platform, fn) {
@@ -317,11 +321,14 @@ test('compact: the new epoch is saved before the index is opened', () => {
   const T = Date.now() - 3600000;
   const tr = path.join(base, 'session.jsonl');
   fs.writeFileSync(tr, [use('t1', 'Read', { file_path: a }, T), result('t1', T + 1000)].join('\n') + '\n');
-  // Stands in for Claude Code ending the hook at its timeout while the index is being read.
+  // Stands in for Claude Code ending the hook at its timeout while the index is being read: no exit handler, no
+  // cleanup. The marker shows the kill came from there (on Windows a failed start also ends with status 1).
   const storeJs = JSON.stringify(path.join(__dirname, '..', 'scripts', 'lib', 'store.js'));
-  const kill = writeFile(path.join(base, 'kill.js'),
-    `require(${storeJs}).openRead = () => process.kill(process.pid, 'SIGKILL');\n`);
-  const env = { ...process.env, NODE_OPTIONS: `--require "${kill}"` };
+  const marker = path.join(base, 'killed-at-open');
+  const kill = writeFile(path.join(base, 'kill.js'), `require(${storeJs}).openRead = () => {\n`
+    + `  require('fs').writeFileSync(${JSON.stringify(marker)}, '');\n`
+    + `  process.kill(process.pid, 'SIGKILL');\n};\n`);
+  const env = { ...process.env, NODE_OPTIONS: requireOption(kill) };
   for (const k of ['XCUE', 'XCUE_DRY', 'NODE_TEST_CONTEXT', 'CLAUDE_CONFIG_DIR']) delete env[k];
   const r = spawnSync(process.execPath, ['--no-warnings', START], {
     input: JSON.stringify({
@@ -329,7 +336,9 @@ test('compact: the new epoch is saved before the index is opened', () => {
     }),
     env, encoding: 'utf8', timeout: 30000,
   });
-  assert.equal(r.signal, 'SIGKILL');
+  assert.ok(killedHard(r), `killed: status ${r.status}, signal ${r.signal}, ${r.stderr}`);
+  assert.ok(fs.existsSync(marker), 'killed while opening the index');
+  assert.equal(r.stderr, '');
   assert.equal(r.stdout, '');
   const st = seen.load(cfg.indexDir, 'k1');
   assert.equal(st.epoch, 1);

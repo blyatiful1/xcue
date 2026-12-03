@@ -1,12 +1,19 @@
 'use strict';
-// Per-session state (section 6.5): pointers given this epoch, characters injected, the epoch number, and the
-// transcript scan state of changed-since-read (section 2.2). One JSON file per session under <indexDir>/sessions.
+// Per-session state (section 6.5): pointers given this epoch, characters injected, the epoch number, the prompts
+// searched this epoch (as hashes, never text), and the transcript scan state of changed-since-read (section 2.2). One
+// JSON file per session under <indexDir>/sessions.
 
 const fs = require('fs');
 const path = require('path');
 const { isDry } = require('./log');
 
 const MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+// Prompt hashes kept per epoch. A weeks-long epoch holds hourly check-ins and the person's prompts; the oldest hash
+// goes first, so a prompt repeated within the last MAX_PROMPTS stays a repeat and the file stays small (17 bytes each).
+const MAX_PROMPTS = 2000;
+const PROMPT_KEY = /^[0-9a-f]{16}$/;
+// The session's random key for the prompt keys: 16 bytes, as 32 hex characters.
+const SALT = /^[0-9a-f]{32}$/;
 
 function sanitize(sessionId) {
   const s = String(sessionId == null ? '' : sessionId).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
@@ -23,8 +30,8 @@ function fileFor(indexDir, sessionId) {
 
 function fresh(sessionId) {
   return {
-    v: 1, session: String(sessionId == null ? '' : sessionId), epoch: 0, chars: 0, pointers: [], offset: 0,
-    touched: {}, skills: {}, reported: {}, updated: null,
+    v: 1, session: String(sessionId == null ? '' : sessionId), epoch: 0, chars: 0, pointers: [], prompts: [],
+    salt: null, offset: 0, scanSkipped: 0, touched: {}, skills: {}, reported: {}, updated: null,
   };
 }
 
@@ -53,7 +60,12 @@ function load(indexDir, sessionId) {
   st.epoch = count(raw.epoch);
   st.chars = count(raw.chars);
   st.pointers = Array.isArray(raw.pointers) ? raw.pointers.filter((p) => typeof p === 'string') : [];
+  // Keys made without the session's salt (a state written before it existed) can match nothing: they are dropped.
+  st.salt = typeof raw.salt === 'string' && SALT.test(raw.salt) ? raw.salt : null;
+  st.prompts = st.salt && Array.isArray(raw.prompts)
+    ? raw.prompts.filter((p) => typeof p === 'string' && PROMPT_KEY.test(p)) : [];
   st.offset = count(raw.offset);
+  st.scanSkipped = count(raw.scanSkipped);
   st.touched = msMap(raw.touched);
   st.reported = msMap(raw.reported);
   if (raw.skills && typeof raw.skills === 'object' && !Array.isArray(raw.skills)) {
@@ -99,11 +111,51 @@ function save(indexDir, state) {
   return true;
 }
 
-// After a compaction or /clear the pointers given before are gone from the context, so they may be given again.
+// After a compaction or /clear the pointers given before are gone from the context, so they may be given again, and
+// a prompt searched before may be searched again. The salt stays: it belongs to the session, not the epoch.
 function newEpoch(state) {
   state.epoch = count(state.epoch) + 1;
   state.pointers = [];
+  state.prompts = [];
   state.chars = 0;
+  return state;
+}
+
+// The session's salt for promptKey, made on first use and saved with the state (section 6.5).
+function saltOf(state) {
+  if (typeof state.salt !== 'string' || !SALT.test(state.salt)) {
+    state.salt = require('crypto').randomBytes(16).toString('hex');
+    // Keys made under another salt can match nothing now.
+    state.prompts = [];
+  }
+  return state.salt;
+}
+
+// The key of a prompt for the repeat rule (section 2.4): HMAC-SHA256 of the normalized text under the session's
+// random salt, first 16 hex characters. Never the text: a prompt can hold pasted secrets. The rule needs equal keys
+// within one session only, so the salt keeps the same prompt from having the same key in two sessions (a session file
+// cannot be linked to another by its prompts) and rules out a precomputed table of short prompts; it does not stop
+// someone who holds the session file from testing guesses one by one. Normalized: trimmed, every run of white space
+// one space. Claude Code 2.1.334 fires a scheduled task with its stored prompt as is (the fire time goes into a
+// separate scheduled_task_fire row of the transcript, not into the prompt), so the repeats of a check-in have equal
+// keys.
+function promptKey(text, salt) {
+  if (typeof salt !== 'string' || !SALT.test(salt)) throw new TypeError('promptKey needs a 32-hex-character salt');
+  const norm = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+  const mac = require('crypto').createHmac('sha256', Buffer.from(salt, 'hex'));
+  return mac.update(norm, 'utf8').digest('hex').slice(0, 16);
+}
+
+function isRepeat(state, key) {
+  return Array.isArray(state.prompts) && state.prompts.includes(key);
+}
+
+// Adds key to this epoch's prompts, dropping the oldest past MAX_PROMPTS.
+function addPrompt(state, key) {
+  if (!Array.isArray(state.prompts)) state.prompts = [];
+  if (state.prompts.includes(key)) return state;
+  state.prompts.push(key);
+  if (state.prompts.length > MAX_PROMPTS) state.prompts.splice(0, state.prompts.length - MAX_PROMPTS);
   return state;
 }
 
@@ -128,4 +180,7 @@ function cleanup(indexDir, maxAgeMs = MAX_AGE_MS) {
   return removed;
 }
 
-module.exports = { MAX_AGE_MS, sanitize, sessionsDir, fileFor, fresh, load, save, newEpoch, cleanup };
+module.exports = {
+  MAX_AGE_MS, MAX_PROMPTS, sanitize, sessionsDir, fileFor, fresh, load, save, newEpoch, saltOf, promptKey, isRepeat,
+  addPrompt, cleanup,
+};

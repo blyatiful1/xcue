@@ -22,7 +22,7 @@ const DEFAULTS = {
     maxPromptChars: 4000, notifications: 'off', skipTags: ['task-notification'],
     typo: false, ab: false,
   },
-  compact: { changedSinceRead: true, maxPaths: 5, skillCut: true, skillCutChars: 20000 },
+  compact: { changedSinceRead: true, maxPaths: 5, skillCut: true, skillCutChars: 20000, maxSkillCuts: 5 },
 };
 
 const TEMPLATE = {
@@ -118,7 +118,8 @@ function absolutePaths(list, key, errors) {
 // is used, so a typo neither stops xcue nor changes what it does in silence.
 const BOOLEANS = [['deny', 'useDefaults'], ['mask', 'email'], ['mask', 'phone'], ['hook', 'typo'], ['hook', 'ab'],
   ['compact', 'changedSinceRead'], ['compact', 'skillCut']];
-const WHOLE = [['limits', 'maxFilesPerSource', 1], ['limits', 'maxDepth', 0], ['compact', 'maxPaths', 0]];
+const WHOLE = [['limits', 'maxFilesPerSource', 1], ['limits', 'maxDepth', 0], ['compact', 'maxPaths', 0],
+  ['compact', 'maxSkillCuts', 0]];
 
 function checkTypes(cfg, errors) {
   for (const [sec, k] of BOOLEANS) {

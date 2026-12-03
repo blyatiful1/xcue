@@ -17,6 +17,7 @@ const query = require('../scripts/lib/query');
 const hookio = require('../scripts/lib/hookio');
 const pointer = require('../scripts/lib/pointer');
 const seen = require('../scripts/lib/seen');
+const { native, rmTree } = require('./portable');
 
 delete process.env.XCUE_DRY;
 delete process.env.XCUE;
@@ -80,7 +81,7 @@ function setup(t, patch = {}) {
   env.errorLog = () => readLines(path.join(home, 'logs', 'xcue.log'));
   t.after(() => {
     delete process.env.XCUE_DRY;
-    fs.rmSync(base, { recursive: true, force: true });
+    rmTree(base);
   });
   return env;
 }
@@ -89,10 +90,10 @@ function fiveDocs(env) {
   for (let i = 1; i <= 5; i++) env.note(`ZAN-${i}.md`, `# Zan ${i}\n\nThe zanzibar procedure, part ${i}.\n`);
 }
 
-// The docs of the five that the first answer did not give.
+// The docs of the five that the first answer did not give, as the hook shows them (notes\ZAN-1.md on Windows).
 function notGiven(env, items) {
   const given = new Set(items.map((it) => it.slice(0, it.lastIndexOf(':'))));
-  return [1, 2, 3, 4, 5].map((i) => `notes/ZAN-${i}.md`).filter((p) => !given.has(p));
+  return [1, 2, 3, 4, 5].map((i) => native(`notes/ZAN-${i}.md`)).filter((p) => !given.has(p));
 }
 
 // ---- prompt-1: query-time freshness checks the hits that will be shown ----
@@ -106,8 +107,9 @@ test('prompt-1: a gone file among the pointers to be shown is dropped, not given
   const rest = notGiven(env, first);
   assert.equal(rest.length, 2);
   for (const rel of rest) fs.rmSync(path.join(env.proj, rel));
-  // The first three hits are seen; the two left are gone. Nothing is left to give.
-  assert.equal(env.prompt('how does the zanzibar procedure go?'), '');
+  // The first three hits are seen; the two left are gone. Nothing is left to give. (Other words: the same prompt
+  // again would be a repeat, silent before any search.)
+  assert.equal(env.prompt('how does the zanzibar procedure go, then?'), '');
   assert.equal(env.pointerLog().at(-1).silent, 'seen');
 });
 
@@ -122,7 +124,7 @@ test('prompt-1: a changed file among the pointers to be shown is reindexed befor
     const f = path.join(env.proj, rel);
     fs.writeFileSync(f, filler + fs.readFileSync(f, 'utf8'));
   }
-  const second = env.items(env.prompt('zanzibar'));
+  const second = env.items(env.prompt('zanzibar again'));
   assert.equal(second.length, 2);
   for (const it of second) {
     const m = /^(.*):(\d+)-(\d+)$/.exec(it);
@@ -166,14 +168,19 @@ test('prompt-1: a stale hit is queued in pending when the index is busy, and not
   env.pass();
   const f = path.join(env.notes, 'ZAN-2.md');
   fs.writeFileSync(f, '# Zan 2\n\nmore lines\n\nThe zanzibar procedure, part 2, changed.\n');
+  // Closed here, not in a t.after: after hooks run in the order they were added, so the removal of the temp folder
+  // would come first and fail on Windows while this handle still holds the database open (owner finding 6).
   const holder = store.openWrite(store.dbPath(env.cfg));
-  t.after(() => holder.close());
-  holder.exec('BEGIN IMMEDIATE');
   try {
-    const res = query.run(env.cfg, 'zanzibar procedure part', { mode: 'hook', k: 5 });
-    assert.equal(res.hits.length, 5);
+    holder.exec('BEGIN IMMEDIATE');
+    try {
+      const res = query.run(env.cfg, 'zanzibar procedure part', { mode: 'hook', k: 5 });
+      assert.equal(res.hits.length, 5);
+    } finally {
+      holder.exec('ROLLBACK');
+    }
   } finally {
-    holder.exec('ROLLBACK');
+    holder.close();
   }
   assert.deepEqual(readLines(indexer.pendingPath(env.indexDir)), [f]);
   assert.deepEqual(env.errorLog(), []);
@@ -238,8 +245,8 @@ test('prompt-3: a pointer given before a cd within the project is not given agai
   const env = setup(t);
   env.note('ZAN-1.md', '# Zan 1\n\nThe zanzibar procedure, part 1.\n');
   env.pass();
-  assert.deepEqual(env.items(env.prompt('zanzibar')), ['notes/ZAN-1.md:1-3']);
-  assert.equal(env.prompt('zanzibar', { cwd: env.notes }), '');
+  assert.deepEqual(env.items(env.prompt('zanzibar')), [`${native('notes/ZAN-1.md')}:1-3`]);
+  assert.equal(env.prompt('zanzibar again', { cwd: env.notes }), '');
   assert.equal(env.pointerLog().at(-1).silent, 'seen');
   assert.equal(env.prompt('zanzibar'), '');
   const st = seen.load(env.indexDir, 'sess-1');

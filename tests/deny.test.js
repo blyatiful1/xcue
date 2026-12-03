@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const { normPath, globMatch, matchRel, makeDeny, DEFAULT_DENY } = require('../scripts/lib/deny');
 const config = require('../scripts/lib/config');
@@ -26,7 +27,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 function cfgWith(deny, extra = {}) {
@@ -90,6 +91,23 @@ test('defaults: shipped entries, and useDefaults false drops them', () => {
     ['a/call.srt', 'fileNames'],
     ['a/my-credentials.md', 'fileNames'],
     ['a/client-secret.md', 'nameAny'],
+    ['a/sealed-bid.md', 'nameAny'],
+    ['sealed/plan.md', 'nameAny'],
+    ['a/.dev.vars', 'fileNames'],
+    ['a/id_rsa', 'fileNames'],
+    ['a/id_rsa.pub', 'fileNames'],
+    ['a/id_ed25519', 'fileNames'],
+    ['a/id_ecdsa', 'fileNames'],
+    ['a/id_dsa', 'fileNames'],
+    ['a/Passwords.KDBX', 'fileNames'],
+    ['a/cert.p12', 'fileNames'],
+    ['a/cert.pfx', 'fileNames'],
+    ['a/putty.ppk', 'fileNames'],
+    ['a/store.jks', 'fileNames'],
+    ['a/release.keystore', 'fileNames'],
+    ['a/.netrc', 'fileNames'],
+    ['a/.pgpass', 'fileNames'],
+    ['a/.pypirc', 'fileNames'],
   ];
   for (const [rel, rule] of cases) {
     assert.equal(on.check(path.join(root, rel), rel, false), rule, rel);
@@ -188,4 +206,110 @@ test('user entries add to the defaults and are case-insensitive', () => {
   assert.equal(deny.check(path.join(root, 'x/table.csv'), 'x/table.csv', false), 'fileNames');
   assert.equal(deny.check(path.join(root, 'data/x.md'), 'data/x.md', false), 'dirNames');
   assert.equal(deny.check(path.join(root, 'node_modules/x.md'), 'node_modules/x.md', false), 'dirNames');
+});
+
+test('normPath folds the spellings Windows opens as one file: long-path prefixes, "." and "..", trailing dots', () => {
+  assert.equal(normPath('\\\\?\\C:\\Users\\Me\\x.md'), 'c:/users/me/x.md');
+  assert.equal(normPath('\\\\.\\C:\\Users\\Me'), 'c:/users/me');
+  assert.equal(normPath('\\\\?\\UNC\\srv\\share\\x'), normPath('\\\\srv\\share\\x'));
+  assert.equal(normPath('/a/b/../c/./d'), '/a/c/d');
+  assert.equal(normPath('/..'), '/');
+  assert.equal(normPath('C:\\a\\..\\..\\b'), 'c:/b');
+  assert.equal(normPath('../x'), '../x');
+  assert.equal(normPath('C:\\x\\projects.\\p\\s.jsonl. '), 'c:/x/projects/p/s.jsonl');
+  // A segment of dots only is a name, not a parent.
+  assert.equal(normPath('/a/.../b'), '/a/.../b');
+});
+
+// ---- Claude Code's projects folder: always denied but for the memory folders (owner finding 1) ----
+
+test('projects folder: only <project>/memory and what is below it pass; session data stays denied', () => {
+  const R = path.join(home, '.claude', 'projects');
+  const deny = makeDeny(cfgWith({}));
+  const at = (...p) => path.join(R, ...p);
+  const ok = [
+    [R, true], [at('-home-me-app'), true],
+    [at('-home-me-app', 'memory'), true], [at('-home-me-app', 'memory', 'MEMORY.md'), false],
+    [at('-home-me-app', 'memory', 'feedback_testing.md'), false], [at('-home-me-app', 'memory', 'topics'), true],
+    [at('-home-me-app', 'memory', 'topics', 'build.md'), false], [at('-home-me-app', 'memory', 'team', 'x', 'a.md'), false],
+    [at('-home-me-app', 'memory', 'notes.jsonl'), true],
+  ];
+  for (const [p, isDir] of ok) assert.equal(deny.check(p, '', isDir), null, p);
+  const denied = [
+    [R, false], [at('top.md'), false], [at('-home-me-app'), false],
+    [at('-home-me-app', 's1.jsonl'), false], [at('-home-me-app', 'notes.md'), false],
+    [at('-home-me-app', 's1'), true], [at('-home-me-app', 's1', 'subagents', 'agent-a.jsonl'), false],
+    [at('-home-me-app', 's1', 'tool-results', 'out.txt'), false], [at('-home-me-app', 's1', 'notes.md'), false],
+    // A folder named memory deeper inside a session folder is no memory folder.
+    [at('-home-me-app', 's1', 'memory'), true], [at('-home-me-app', 's1', 'memory', 'MEMORY.md'), false],
+    [at('-home-me-app', 'memory'), false],
+    // Inside memory: transcripts by any spelling, the subtrees Claude Code reserves, and dot names.
+    [at('-home-me-app', 'memory', 'x.jsonl'), false], [at('-home-me-app', 'memory', 'X.JSONL'), false],
+    [at('-home-me-app', 'memory', 'x.jsonl. '), false], [at('-home-me-app', 'memory', 'x.jsonl:stream'), false],
+    [at('-home-me-app', 'memory', 'x.jsonl::$DATA'), false],
+    [at('-home-me-app', 'memory', 'logs'), true], [at('-home-me-app', 'memory', 'logs', '2026', 'a.md'), false],
+    [at('-home-me-app', 'memory', 'Sessions', 'a.md'), false], [at('-home-me-app', 'memory', 'proposals', 'a.md'), false],
+    [at('-home-me-app', 'memory', '.consolidate-lock'), false], [at('-home-me-app', 'memory', '.obsidian', 'a.md'), false],
+    // ".." and "." segments are resolved before any rule.
+    [at('-home-me-app', 'memory', '..', 's1', 'notes.md'), false], [at('-home-me-app', 'memory', '..', 's1.jsonl'), false],
+    [path.join(home, 'x', '..', '.claude', 'projects', 'p', 's1', 'a.md'), false],
+  ];
+  for (const [p, isDir] of denied) assert.equal(deny.check(p, '', isDir), 'always', `${p} ${isDir ? 'dir' : 'file'}`);
+  assert.equal(deny.check(at('-home-me-app', 'memory', '.', 'MEMORY.md'), '', false), null);
+  // The other rules still apply inside memory.
+  assert.equal(deny.check(at('p', 'memory', 'api-token.md'), 'p/memory/api-token.md', false), 'fileNames');
+});
+
+test('projects folder: deny.allow and the folder as a source root cannot lift session data', () => {
+  const R = path.join(home, '.claude', 'projects');
+  const deny = makeDeny(cfgWith({ allow: [R, path.join(R, 'p', 's1')], prefixes: [home] }));
+  assert.equal(deny.check(path.join(R, 'p', 's1.jsonl'), 's1.jsonl', false), 'always');
+  assert.equal(deny.check(path.join(R, 'p', 's1', 'a.md'), 'a.md', false), 'always');
+  assert.equal(deny.check(path.join(R, 'p', 'memory', 'MEMORY.md'), 'p/memory/MEMORY.md', false), null);
+});
+
+test('projects folder on Windows: CLAUDE_CONFIG_DIR, letter case, the long-path prefix and trailing dots', () => {
+  const old = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = 'C:\\Users\\Me\\.claude';
+  try {
+    const deny = makeDeny(cfgWith({}));
+    const check = (p, isDir = false) => deny.check(p, '', isDir);
+    assert.equal(check('c:\\users\\me\\.CLAUDE\\Projects\\C--Users-Me-app\\Memory\\MEMORY.md'), null);
+    assert.equal(check('C:/Users/Me/.claude/projects/C--Users-Me-app/memory/topics/a.md'), null);
+    assert.equal(check('C:\\Users\\Me\\.claude\\projects\\C--Users-Me-app\\0a1b.jsonl'), 'always');
+    assert.equal(check('\\\\?\\C:\\Users\\Me\\.claude\\projects\\p\\0a1b.jsonl'), 'always');
+    assert.equal(check('C:\\Users\\Me\\.claude\\projects.\\p\\s1\\a.md'), 'always');
+    assert.equal(check('C:\\Users\\Me\\.claude\\projects\\P\\S1\\MEMORY\\A.MD'), 'always');
+    assert.equal(check('C:\\Users\\Me\\.claude\\projects\\p\\memory\\..\\s1\\a.md'), 'always');
+    assert.equal(check('C:\\Users\\Me\\.claude\\projects\\p\\memory\\a.jsonl.'), 'always');
+    // ~/.claude/projects stays denied beside it.
+    assert.equal(check(path.join(home, '.claude', 'projects', 'p', 's.jsonl')), 'always');
+    assert.equal(deny.alwaysDenied('C:\\Users\\Me\\.claude\\projects\\p\\s1', true).path,
+      'C:\\Users\\Me\\.claude\\projects');
+    assert.deepEqual(deny.projectsLevel('c:\\users\\me\\.claude\\projects\\p'),
+      [{ path: 'C:\\Users\\Me\\.claude\\projects', inside: true }]);
+    assert.deepEqual(deny.projectsLevel('C:\\Users\\Me'), [{ path: 'C:\\Users\\Me\\.claude\\projects', inside: false }]);
+    assert.equal(deny.projectsLevel('C:\\Users\\Me\\.claude\\projects\\p\\memory'), null);
+  } finally {
+    if (old === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = old;
+  }
+});
+
+test('always-denied folders are denied by their real spelling too: a home reached through a link', () => {
+  const real = path.join(home, 'real-home');
+  const link = path.join(home, 'link-home');
+  fs.mkdirSync(path.join(real, '.claude', 'projects', 'p', 's1'), { recursive: true });
+  fs.symlinkSync(real, link, 'junction');
+  const saved2 = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = link;
+  process.env.USERPROFILE = link;
+  try {
+    const deny = makeDeny(cfgWith({}));
+    assert.equal(deny.check(path.join(link, '.claude', 'projects', 'p', 's1', 'a.md'), '', false), 'always');
+    // A source configured by the real path reaches the same folder.
+    assert.equal(deny.check(path.join(real, '.claude', 'projects', 'p', 's1', 'a.md'), '', false), 'always');
+    assert.equal(deny.check(path.join(real, '.claude', 'projects', 'p', 'memory', 'a.md'), '', false), null);
+  } finally {
+    Object.assign(process.env, saved2);
+  }
 });

@@ -1,15 +1,19 @@
 'use strict';
 // Secret scan (section 5.6). Patterns need key-shaped content after the prefix, so prose that only names a
-// key format stays findable. Every pattern is linear: no nested quantifiers, one fixed prefix per match.
+// key format stays findable. Every pattern is linear: no nested quantifiers, and a fixed prefix or only bounded repeats
+// before the first unbounded one.
 
 const B = '(?<![A-Za-z0-9_-])'; // the prefix must start a token, so "risk-assessment..." is not "sk-..."
 
+// Names are stable: secret_hit rows and verify output carry them. New shapes get new names.
 const PATTERNS = [
   ['private-key', /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/g],
   ['github-pat', new RegExp(B + 'ghp_[A-Za-z0-9]{36}', 'g')],
   ['github-fine-pat', new RegExp(B + 'github_pat_[A-Za-z0-9_]{60,}', 'g')],
   ['anthropic-key', new RegExp(B + 'sk-ant-[A-Za-z0-9_-]{20,}', 'g')],
-  ['openai-key', new RegExp(B + 'sk-[A-Za-z0-9]{20,}', 'g')],
+  // Project, service-account and admin keys put a word and a dash after sk-, which the plain shape's class lacks, and
+  // their body holds - and _.
+  ['openai-key', new RegExp(B + 'sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})', 'g')],
   ['aws-access-key', new RegExp(B + 'AKIA[0-9A-Z]{16}', 'g')],
   ['slack-token', new RegExp(B + 'xox[abprs]-[A-Za-z0-9-]{10,}', 'g')],
   // The separator run is unbounded as in section 5.6, so column-aligned config lines match; it stays linear because
@@ -18,6 +22,23 @@ const PATTERNS = [
   ['jwt', new RegExp(B + 'eyJ[A-Za-z0-9_-]{20,}\\.', 'g')],
   ['google-oauth-secret', new RegExp(B + 'GOCSPX-[A-Za-z0-9_-]{20,}', 'g')],
   ['google-api-key', new RegExp(B + 'AIza[0-9A-Za-z_-]{35}', 'g')],
+  // OAuth, user-to-server, server-to-server and refresh tokens; ghp_ keeps its own name.
+  ['github-token', new RegExp(B + 'gh[ousr]_[A-Za-z0-9]{36}', 'g')],
+  ['stripe-key', new RegExp(B + '[rs]k_(?:live|test)_[A-Za-z0-9]{16,}', 'g')],
+  ['riot-key', new RegExp(B + 'RGAPI-' + [8, 4, 4, 4, 12].map((n) => `[0-9a-fA-F]{${n}}`).join('-'), 'g')],
+  ['huggingface-token', new RegExp(B + 'hf_[A-Za-z0-9]{30,}', 'g')],
+  // The user id in base64 (23 to 28 characters), a timestamp and an HMAC, joined by dots. The id is a decimal number,
+  // so its first four characters encode three digits: M, N or O, then T, j, z or D, and so on. That keeps long
+  // CamelCase names with dots out. Every repeat is bounded, so a long run costs a few dozen steps per token start.
+  ['discord-bot-token', new RegExp(B + '[MNO][TjzD][AEIMQUYcgk][w-z0-5][A-Za-z0-9_-]{19,24}\\.[A-Za-z0-9_-]{6}\\.'
+    + '[A-Za-z0-9_-]{27,40}', 'g')],
+  ['gitlab-token', new RegExp(B + 'glpat-[A-Za-z0-9_-]{20,}', 'g')],
+  ['npm-token', new RegExp(B + 'npm_[A-Za-z0-9]{36}', 'g')],
+  // A PyPI token is a macaroon whose fixed start encodes the index's host (pypi.org or test.pypi.org).
+  ['pypi-token', new RegExp(B + 'pypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[A-Za-z0-9_-]{50,}', 'g')],
+  ['sendgrid-key', new RegExp(B + 'SG\\.[A-Za-z0-9_-]{22}\\.[A-Za-z0-9_-]{43}', 'g')],
+  ['telegram-bot-token', new RegExp(B + '[0-9]{8,10}:AA[A-Za-z0-9_-]{33}', 'g')],
+  ['xai-key', new RegExp(B + 'xai-[A-Za-z0-9]{20,}', 'g')],
 ];
 
 function compile(extra) {
@@ -105,4 +126,12 @@ function keySpans(lines) {
   return spans;
 }
 
-module.exports = { PATTERNS, compile, scan, scanAll, keySpans };
+// A short hash of a compiled pattern set: each name, source and flags. The index stores the one it was built with, and
+// a pass that finds another rebuilds the index, so a doc indexed before a pattern existed (or was widened) loses the
+// chunks that pattern now drops, although the doc itself did not change.
+function signature(patterns) {
+  const text = (patterns || PATTERNS).map(([name, re]) => `${name}\u0000${re.source}\u0000${re.flags}`).join('\u0001');
+  return require('crypto').createHash('sha256').update(text).digest('hex').slice(0, 16);
+}
+
+module.exports = { PATTERNS, compile, scan, scanAll, keySpans, signature };

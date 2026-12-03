@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const { terms, termList, pieces, forms, clean } = require('../scripts/lib/terms');
 
@@ -22,7 +23,7 @@ beforeEach(() => {
 
 afterEach(() => {
   if (savedHome === undefined) delete process.env.XCUE_HOME; else process.env.XCUE_HOME = savedHome;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 test('the three examples of section 5.5, order included', () => {

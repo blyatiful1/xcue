@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { rmTree } = require('./portable');
 
 const config = require('../scripts/lib/config');
 
@@ -26,7 +27,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
-  fs.rmSync(home, { recursive: true, force: true });
+  rmTree(home);
 });
 
 function writeConfig(obj, raw) {
@@ -57,7 +58,9 @@ test('load merges the config over the defaults', () => {
   assert.deepEqual(cfg.mask, { email: true, phone: false });
   assert.deepEqual(cfg.include, ['*.md']);
   assert.deepEqual(cfg.limits, { maxFilesPerSource: 200000, maxDepth: 32 });
-  assert.deepEqual(cfg.compact, { changedSinceRead: true, maxPaths: 5, skillCut: true, skillCutChars: 20000 });
+  assert.deepEqual(cfg.compact, {
+    changedSinceRead: true, maxPaths: 5, skillCut: true, skillCutChars: 20000, maxSkillCuts: 5,
+  });
   assert.deepEqual(cfg.errors, []);
   assert.deepEqual(cfg.scopes, []);
   assert.deepEqual(cfg.sources, []);
@@ -144,6 +147,16 @@ test('config errors are collected, never thrown', () => {
   assert.equal(cfg.hook.k, 3, 'a bad number falls back to the default');
   assert.equal(cfg.hook.budget, 300000);
   assert.equal(cfg.chunk.chars, 1500);
+});
+
+test('compact.maxSkillCuts is a whole number of at least 0, else an error and the default', () => {
+  assert.equal(config.normalize({ compact: { maxSkillCuts: 0 } }, xhome).compact.maxSkillCuts, 0);
+  assert.equal(config.normalize({ compact: { maxSkillCuts: 2 } }, xhome).errors.length, 0);
+  for (const bad of [-1, 1.5, '3', true, null]) {
+    const cfg = config.normalize({ compact: { maxSkillCuts: bad } }, xhome);
+    assert.equal(cfg.compact.maxSkillCuts, 5, String(bad));
+    if (bad !== null) assert.deepEqual(cfg.errors, ['compact.maxSkillCuts must be a non-negative whole number']);
+  }
 });
 
 test('lists keep only non-empty strings; records keep objects', () => {

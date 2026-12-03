@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { linkDir, tryLinkFile, NO_FILE_LINKS, rmTree } = require('./portable');
 
 let base;
 let home;
@@ -11,6 +12,8 @@ let docs;
 let config;
 let deny;
 let walk;
+// Whether this machine lets the suite make file symlinks (Windows needs a privilege for them; junctions need none).
+let fileLinks;
 
 function write(rel, text = '# t\n') {
   const f = path.join(docs, ...rel.split('/'));
@@ -42,14 +45,15 @@ test.before(() => {
   write('node_modules/x.md');
   write('archive-old/y.md');
   write('archive-old/z.md');
-  fs.symlinkSync(path.join(docs, 'sub'), path.join(docs, 'link-dir'), 'junction');
-  fs.symlinkSync(path.join(docs, 'a.md'), path.join(docs, 'link.md'), 'file');
+  linkDir(path.join(docs, 'sub'), path.join(docs, 'link-dir'));
   fs.writeFileSync(path.join(base, 'single.md'), 'x');
-  fs.symlinkSync(path.join(base, 'single.md'), path.join(base, 'single-link.md'), 'file');
+  // Without the right to make file links the cases that need one skip; the folder link (a junction) is always here.
+  fileLinks = tryLinkFile(path.join(docs, 'a.md'), path.join(docs, 'link.md'))
+    && tryLinkFile(path.join(base, 'single.md'), path.join(base, 'single-link.md'));
 });
 
 test.after(() => {
-  fs.rmSync(base, { recursive: true, force: true });
+  rmTree(base);
 });
 
 function setup(sources, extra = {}) {
@@ -134,12 +138,11 @@ test('sourceByName gives matching files another source name', () => {
   assert.equal(entries.find((e) => e.rel === 'a.md').source, 'notes');
 });
 
-test('file sources: entry, deny, links and missing files', () => {
+test('file sources: entry, deny and missing files', () => {
   const single = path.join(base, 'single.md');
   const { entries, stats } = run([
     { name: 'one', kind: 'file', path: single },
     { name: 'gone', kind: 'file', path: path.join(base, 'missing.md') },
-    { name: 'linked', kind: 'file', path: path.join(base, 'single-link.md') },
     { name: 'tok', kind: 'file', path: path.join(docs, 'notes-token.md') },
   ]);
   const st = fs.statSync(single);
@@ -147,14 +150,32 @@ test('file sources: entry, deny, links and missing files', () => {
     source: 'one', sourceName: 'one', kind: 'file', abs: single, rel: 'single.md', root: base, isHeader: false,
     size: st.size, mtimeMs: st.mtimeMs,
   }]);
-  assert.deepEqual(stats.denied, { symlink: 1, fileNames: 1 });
-  assert.deepEqual(stats.files, { one: 1, gone: 0, linked: 0, tok: 0 });
+  assert.deepEqual(stats.denied, { fileNames: 1 });
+  assert.deepEqual(stats.files, { one: 1, gone: 0, tok: 0 });
+});
+
+// A test of its own, so a machine that cannot make file links skips only this (owner finding 6).
+test('file links: a linked file source is denied as a symlink, a linked file in a folder is no doc', (t) => {
+  if (!fileLinks) {
+    t.skip(NO_FILE_LINKS);
+    return;
+  }
+  const { entries, stats } = run([
+    { name: 'one', kind: 'file', path: path.join(base, 'single.md') },
+    { name: 'linked', kind: 'file', path: path.join(base, 'single-link.md') },
+  ]);
+  assert.deepEqual(entries.map((e) => e.source), ['one']);
+  assert.deepEqual(stats.denied, { symlink: 1 });
+  assert.deepEqual(stats.files, { one: 1, linked: 0 });
+  const { cfg, d } = setup([{ name: 'notes', kind: 'dir', root: docs, recursive: true }]);
+  assert.equal(walk.resolveFile(cfg, path.join(docs, 'link.md'), d), null, 'a link');
+  assert.ok(fs.lstatSync(path.join(docs, 'link.md')).isSymbolicLink());
 });
 
 test('a root under XCUE_HOME is always denied; a linked root is not followed', () => {
   fs.mkdirSync(path.join(home, 'notes'), { recursive: true });
   fs.writeFileSync(path.join(home, 'notes', 'q.md'), 'x');
-  fs.symlinkSync(docs, path.join(base, 'docs-link'), 'junction');
+  linkDir(docs, path.join(base, 'docs-link'));
   const { entries, stats } = run([
     { name: 'h', kind: 'dir', root: path.join(home, 'notes') },
     { name: 'l', kind: 'dir', root: path.join(base, 'docs-link') },
@@ -204,7 +225,6 @@ test('resolveFile follows the walk rules', () => {
   assert.equal(r(path.join(docs, 'node_modules', 'x.md')), null, 'denied folder');
   assert.equal(r(path.join(docs, 'other', 'e.md')), null, 'not in includeDirs');
   assert.equal(r(path.join(docs, 'link-dir', 'c.md')), null, 'through a link');
-  assert.equal(r(path.join(docs, 'link.md')), null, 'a link');
   assert.equal(r(path.join(docs, 'missing.md')), null, 'missing');
   assert.equal(r(path.join(base, 'elsewhere.md')), null, 'outside every source');
   assert.equal(r(docs), null, 'the root itself');

@@ -3,6 +3,7 @@
 // the lock, the pending file and the pass statistics doctor shows.
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const config = require('./config');
@@ -22,14 +23,22 @@ const LOCK_FILE = 'index.lock';
 const LAST_FILE = 'index.last';
 const PENDING_FILE = 'pending';
 const EVAL_SETS_FILE = 'eval-sets.json';
-const LOCK_STALE_MS = 2 * 3600 * 1000;
+// A pass refreshes the lock's mtime (its heartbeat) at least every 30 s; this many missed heartbeats in a row mean it
+// is gone, even when its pid now belongs to another process (Windows reuses pids quickly).
+const LOCK_STALE_MS = 10 * 60 * 1000;
+// The heartbeat is due this long after the last one, so a step of up to 20 s between two calls still beats within
+// 30 s.
+const HEARTBEAT_MS = 10 * 1000;
 // A lock file that cannot be parsed may be in the middle of being written; after this long it is garbage.
 const LOCK_UNREADABLE_MS = 60 * 1000;
+const LOCK_LOST = 'XCUE_LOCK_LOST';
 const SESSION_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 const DF_MAX_AGE_MS = 24 * 3600 * 1000;
 const DF_CHANGED_SHARE = 0.05;
 const GIT_BATCH = 500;
 const RULE_PATHS_MAX = 1000;
+// meta key: the signature of the secret patterns the index was built with (secrets.signature).
+const SCAN_SIG = 'secrets_sig';
 
 const DOC_COLS = 'id, source, kind, path, repo, ref, relpath, size, mtime_ms, sha256, blob, n_chunks, dropped, dup_of, superseded';
 
@@ -96,7 +105,7 @@ function message(err) {
   return err && err.message ? err.message : String(err);
 }
 
-// ---- lock, last pass ----
+// ---- lock, heartbeat, last pass ----
 
 function lockPath(indexDir) {
   return path.join(indexDir, LOCK_FILE);
@@ -113,37 +122,123 @@ function pidAlive(pid) {
   }
 }
 
+// Linux only, where it costs one small read: the start time of a pid (clock ticks since boot, field 22 of
+// /proc/<pid>/stat), which tells the pass that took a lock from a later process that got its pid. null elsewhere.
+function procStart(pid) {
+  if (process.platform !== 'linux') return null;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // Field 2, the command name, is in parentheses and may itself hold spaces and parentheses.
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return /^\d+$/.test(fields[19] || '') ? fields[19] : null;
+  } catch {
+    return null;
+  }
+}
+
+// {raw, info, mtimeMs} or null when there is no lock. The mtime is the pass's last heartbeat.
 function readLock(file) {
   const raw = readQuiet(file);
   if (raw === null) return null;
+  let mtimeMs;
+  try { mtimeMs = fs.statSync(file).mtimeMs; } catch { return null; }
   let info = null;
   try { info = JSON.parse(raw); } catch { info = null; }
-  return { raw, info: info && typeof info === 'object' ? info : null };
+  return { raw, info: info && typeof info === 'object' ? info : null, mtimeMs };
 }
 
-function lockStale(file, lock) {
-  if (!lock.info) {
-    try { return Date.now() - fs.statSync(file).mtimeMs > LOCK_UNREADABLE_MS; } catch { return true; }
+// Why a lock is stale ('unreadable', 'no-heartbeat', 'pid-gone', 'pid-reused'), or null while its pass may live.
+// A pid alone cannot tell: Windows hands a dead pass's pid to a new process within minutes, so a lock whose heartbeat
+// stopped is stale whatever its pid.
+function staleWhy(lock) {
+  const age = Date.now() - lock.mtimeMs;
+  if (!lock.info) return age > LOCK_UNREADABLE_MS ? 'unreadable' : null;
+  if (age > LOCK_STALE_MS) return 'no-heartbeat';
+  // Taken on another machine (an index folder on a share): its pid means nothing here, its heartbeat does.
+  if (typeof lock.info.host === 'string' && lock.info.host !== os.hostname()) return null;
+  if (!pidAlive(lock.info.pid)) return 'pid-gone';
+  if (lock.info.pidStart !== undefined) {
+    const now = procStart(lock.info.pid);
+    if (now !== null && now !== String(lock.info.pidStart)) return 'pid-reused';
   }
-  const started = Date.parse(lock.info.started);
-  if (!Number.isFinite(started) || Date.now() - started > LOCK_STALE_MS) return true;
-  return !pidAlive(lock.info.pid);
+  return null;
+}
+
+// Locks this process holds, by file: {started, last (ms of the last heartbeat), lost}.
+const held = new Map();
+
+function lockLostError() {
+  const e = new Error(`${LOCK_FILE} was taken over by another pass after this one missed its heartbeats for over `
+    + `${LOCK_STALE_MS / 60000} min (the computer slept, or one step stalled); this pass stopped`);
+  e.code = LOCK_LOST;
+  return e;
+}
+
+// A pass is synchronous, so a timer would never fire while it works: its loops call this instead. Costs one clock
+// read until a heartbeat is due; then it checks that the lock is still this pass's and sets its mtime to now. A lock
+// another pass took over (this one missed its heartbeats, say while the computer slept) is marked lost, and keepLock
+// stops the pass. force: check now, due or not.
+function heartbeat(force) {
+  if (!held.size) return;
+  const now = Date.now();
+  for (const [file, h] of held) {
+    if (h.lost || (!force && now >= h.last && now - h.last < HEARTBEAT_MS)) continue;
+    let raw;
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      if (e.code === 'ENOENT') h.lost = true;
+      // Else a scanner holds the file for a moment: try again in a second.
+      else h.last = now - HEARTBEAT_MS + 1000;
+      continue;
+    }
+    let info = null;
+    try { info = JSON.parse(raw); } catch { info = null; }
+    if (!info || info.pid !== process.pid || info.started !== h.started) {
+      h.lost = true;
+      continue;
+    }
+    try {
+      fs.utimesSync(file, now / 1000, now / 1000);
+      h.last = now;
+    } catch {
+      h.last = now - HEARTBEAT_MS + 1000;
+    }
+  }
+}
+
+// A heartbeat that throws once the lock is lost, at points where the pass can stop cleanly. Called once per file, so
+// the lock's path is only built when some lock was lost.
+function keepLock(indexDir, force) {
+  heartbeat(force);
+  for (const [file, h] of held) if (h.lost && file === lockPath(indexDir)) throw lockLostError();
+}
+
+// Every entry the walk and the git listing meet goes through deny.check, so a check that beats first is the
+// heartbeat of those loops, without a hook in walk.js or git.js.
+function beatingDeny(deny) {
+  return { ...deny, check: (abs, rel, isDir) => { heartbeat(); return deny.check(abs, rel, isDir); } };
 }
 
 function acquireLock(indexDir) {
   fs.mkdirSync(indexDir, { recursive: true });
   const file = lockPath(indexDir);
-  const body = JSON.stringify({ pid: process.pid, started: nowIso() });
+  // pid and start time are for doctor and the stale rules; the mtime is the heartbeat.
+  const info = { pid: process.pid, started: nowIso(), host: os.hostname() };
+  const start = procStart(process.pid);
+  if (start !== null) info.pidStart = start;
+  const body = JSON.stringify(info);
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       fs.writeFileSync(file, body, { flag: 'wx' });
+      held.set(file, { started: info.started, last: Date.now(), lost: false });
       return true;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
     }
     const lock = readLock(file);
     if (!lock) continue;
-    if (!lockStale(file, lock)) return false;
+    if (!staleWhy(lock)) return false;
     // Read again just before removing: another process may have replaced the stale lock with its own meanwhile.
     if (readQuiet(file) !== lock.raw) return false;
     unlinkQuiet(file);
@@ -153,14 +248,32 @@ function acquireLock(indexDir) {
 
 function releaseLock(indexDir) {
   const file = lockPath(indexDir);
+  const h = held.get(file);
+  held.delete(file);
   const lock = readLock(file);
-  if (lock && lock.info && lock.info.pid === process.pid) unlinkQuiet(file);
+  // Never another pass's lock: one that took this pass's over has another pid or start time.
+  if (!lock || !lock.info || lock.info.pid !== process.pid) return;
+  if (h && lock.info.started !== h.started) return;
+  unlinkQuiet(file);
 }
 
 function lockHeld(indexDir) {
-  const file = lockPath(indexDir);
-  const lock = readLock(file);
-  return !!lock && !lockStale(file, lock);
+  const lock = readLock(lockPath(indexDir));
+  return !!lock && !staleWhy(lock);
+}
+
+// For doctor: null when no lock, else {pid, started, host, heartbeatAgeMs, stale: null | why}.
+function lockInfo(indexDir) {
+  const lock = readLock(lockPath(indexDir));
+  if (!lock) return null;
+  const i = lock.info || {};
+  return {
+    pid: Number.isInteger(i.pid) ? i.pid : null,
+    started: typeof i.started === 'string' ? i.started : null,
+    host: typeof i.host === 'string' ? i.host : null,
+    heartbeatAgeMs: Date.now() - lock.mtimeMs,
+    stale: staleWhy(lock),
+  };
 }
 
 function lastPassMs(indexDir) {
@@ -274,7 +387,7 @@ function makeCtx(db, cfg, opts = {}) {
   for (const [k, sql] of Object.entries(SQL)) st[k] = db.prepare(sql);
   const ctx = {
     db, cfg, st,
-    deny: opts.deny || makeDenyFor(cfg),
+    deny: beatingDeny(opts.deny || makeDenyFor(cfg)),
     patterns: secrets.compile(cfg.secrets && cfg.secrets.extra),
     mask: makeMasker(cfg),
     entries: null,
@@ -315,12 +428,15 @@ function gitTime(ctx, entry) {
   const key = entry.repo + '\0' + entry.ref;
   let times = ctx.gitTimes.get(key);
   if (!times) {
+    // One git log over the whole history: long on a big repository, so a heartbeat on each side.
+    heartbeat();
     try {
       times = git.commitTimes(entry.repo, entry.ref);
     } catch (e) {
       noteError(ctx, `git log ${entry.repo}@${entry.ref}`, e);
       times = new Map();
     }
+    heartbeat();
     ctx.gitTimes.set(key, times);
   }
   // Without a commit time (a shallow clone) the year of a year-less date is resolved against now.
@@ -694,6 +810,7 @@ function collect(cfg, deny, onError) {
   const bounded = new Set(stats.bounds.map((b) => b.source));
   const partial = [];
   for (const src of cfg.sources || []) {
+    heartbeat();
     if (src.kind === 'dir') {
       if (!lstatQuiet(src.root)) partial.push({ source: src.name, why: 'its root is missing', root: src.root });
       else if (bounded.has(src.name)) {
@@ -746,6 +863,7 @@ function ruleMatches(cfg, entries) {
 
 function deleteUnseen(ctx, keep) {
   for (const d of ctx.st.allDocs.all()) {
+    keepLock(ctx.cfg.indexDir);
     if (ctx.entries.has(d.path) || keep(d)) continue;
     try {
       removeByPath(ctx, d.path);
@@ -771,6 +889,7 @@ function runOne(ctx, entry, content, counts, onFile) {
 function runGit(ctx, run, counts, onFile) {
   const todo = [];
   for (const e of run) {
+    heartbeat();
     const row = ctx.st.docByPath.get(e.abs);
     if (row && isUnchanged(row, e)) {
       counts.unchanged++;
@@ -780,6 +899,7 @@ function runGit(ctx, run, counts, onFile) {
   for (let i = 0; i < todo.length; i += GIT_BATCH) {
     const batch = todo.slice(i, i + GIT_BATCH);
     let blobs;
+    keepLock(ctx.cfg.indexDir);
     try {
       blobs = git.catFiles(batch[0].repo, batch.map((e) => e.blob));
     } catch (e) {
@@ -788,6 +908,7 @@ function runGit(ctx, run, counts, onFile) {
       continue;
     }
     for (const e of batch) {
+      keepLock(ctx.cfg.indexDir);
       const buf = blobs.get(e.blob);
       if (!buf) {
         noteError(ctx, e.abs, new Error('blob missing'));
@@ -821,6 +942,7 @@ function indexEntries(ctx, opts, removeUnseen, walked, extra) {
   const onFile = typeof opts.onFile === 'function' ? opts.onFile : null;
   let i = 0;
   while (i < entries.length) {
+    keepLock(ctx.cfg.indexDir);
     const e = entries[i];
     if (e.kind !== 'git') {
       runOne(ctx, e, undefined, counts, onFile);
@@ -853,6 +975,7 @@ function drainPending(ctx) {
   const taken = takePending(ctx.cfg.indexDir);
   const retry = [];
   for (const p of taken.paths) {
+    heartbeat();
     try {
       indexPathIn(ctx, p);
     } catch (e) {
@@ -888,15 +1011,47 @@ function writePassMeta(db, passStats) {
   store.setMeta(db, 'last_pass', nowIso());
 }
 
-function changedPass(cfg, opts, say) {
+// The signature of the secret patterns this config compiles: the built-in ones and secrets.extra.
+function scanSignature(cfg) {
+  return secrets.signature(secrets.compile(cfg.secrets && cfg.secrets.extra));
+}
+
+// True when xcue.db holds docs and was built with other secret patterns than sig, or before the signature was stored
+// (0.1.0). Unchanged docs are not read again by a changed pass, so only a rebuild drops the chunks a new or widened
+// pattern now catches, and only a rebuild leaves no trace of their terms in the FTS segments. An index that cannot
+// be read is left to the pass, which reports it.
+function scanOutdated(cfg, sig) {
+  let db;
+  try {
+    db = store.openRead(store.dbPath(cfg));
+  } catch {
+    return false;
+  }
+  if (!db) return false;
+  try {
+    if (!store.hasSchema(db) || store.getMeta(db, SCAN_SIG) === sig) return false;
+    return !!db.prepare('SELECT 1 FROM doc LIMIT 1').get();
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+// sig: stored when the index is known to match it (it was current, or empty); null leaves the stored one alone.
+function changedPass(cfg, opts, say, sig) {
   const db = store.openWrite(store.dbPath(cfg));
   try {
     const ctx = makeCtx(db, cfg, { say });
     const pending = drainPending(ctx);
     const run = indexEntries(ctx, opts, true);
     const dfRefreshed = dfDue(db);
+    // One long SQLite step on a large index: a heartbeat on each side.
+    keepLock(cfg.indexDir);
     if (dfRefreshed) store.refreshDf(db);
+    heartbeat();
     writePassMeta(db, run.passStats);
+    if (sig) store.setMeta(db, SCAN_SIG, sig);
     return result(ctx, run, { pending, dfRefreshed, swapped: false });
   } finally {
     db.close();
@@ -940,6 +1095,17 @@ function removeBuild(file) {
   for (const s of ['', '-journal', '-wal', '-shm']) unlinkQuiet(file + s);
 }
 
+// A --full pass removes its own xcue.db.new only while it still holds the lock. Once another pass took the lock over
+// (this one was suspended past the stale limit), xcue.db.new under that name is the other pass's build: it is left
+// alone and the pass stops with the lock-lost error, whatever error brought it here (a resumed pass whose file was
+// replaced fails with SQLite's "readonly database", not with a lost lock).
+function removeOwnBuild(cfg, file) {
+  heartbeat(true);
+  const h = held.get(lockPath(cfg.indexDir));
+  if (!h || h.lost) throw lockLostError();
+  removeBuild(file);
+}
+
 // Edits made while xcue.db.new existed went to the pending file; they go into the live index now.
 function drainLive(cfg, say, res) {
   const live = store.openWrite(store.dbPath(cfg));
@@ -956,7 +1122,7 @@ function drainLive(cfg, say, res) {
 // leaves a .new without built_at, which the next pass deletes instead of swapping in. When the walk could not see
 // docs the old index holds and cannot read them again (a missing root, a failed git listing), nothing is built and
 // the old index is kept: a changed pass keeps those docs, and a rebuild must not drop them either.
-function fullPass(cfg, opts, say) {
+function fullPass(cfg, opts, say, sig) {
   const file = newPath(cfg.indexDir);
   const db = store.openBuild(file);
   let res;
@@ -965,6 +1131,7 @@ function fullPass(cfg, opts, say) {
     // The walk runs while xcue.db.new exists, so an edit made meanwhile goes to the pending file (see building()).
     const walked = collect(cfg, ctx.deny, (where, e) => noteError(ctx, where, e));
     const kept = unseenKept(cfg, walked);
+    keepLock(cfg.indexDir);
     if (kept.lost.size) {
       logBounds(cfg, walked.stats);
       for (const [source, v] of kept.lost) {
@@ -978,23 +1145,31 @@ function fullPass(cfg, opts, say) {
       });
     } else {
       const run = indexEntries(ctx, opts, false, walked, kept.extra);
+      // One long SQLite step on a large index: a heartbeat on each side.
+      keepLock(cfg.indexDir);
       store.refreshDf(db);
+      heartbeat();
       writePassMeta(db, run.passStats);
+      store.setMeta(db, SCAN_SIG, sig);
       store.setMeta(db, 'built_at', nowIso());
       res = result(ctx, run, { pending: 0, dfRefreshed: true });
     }
   } catch (e) {
     try { db.close(); } catch { /* the error below matters */ }
-    removeBuild(file);
+    // A pass that lost its lock leaves xcue.db.new alone: it may be the build of the pass that took the lock over.
+    if (e.code !== LOCK_LOST) removeOwnBuild(cfg, file);
     throw e;
   }
   db.close();
   if (res.refused) {
-    removeBuild(file);
+    removeOwnBuild(cfg, file);
     drainLive(cfg, say, res);
     return res;
   }
-  res.swapped = store.swapIn(cfg.indexDir);
+  // Swap only while the lock is still this pass's: after a takeover, xcue.db.new may be another pass's unfinished
+  // build.
+  keepLock(cfg.indexDir, true);
+  res.swapped = swapLogged(cfg, 'the new index');
   if (!res.swapped) {
     say('xcue index: the new index could not be swapped in; it is kept and swapped in at the next pass');
     return res;
@@ -1017,16 +1192,30 @@ function buildComplete(file) {
   }
 }
 
+// store.swapIn with a heartbeat on each side (it can wait out a reader for a few seconds) and, when it fails, one
+// xcue.log line: a background pass prints nowhere else, and doctor counts the line.
+function swapLogged(cfg, what) {
+  heartbeat();
+  const report = {};
+  const ok = store.swapIn(cfg.indexDir, report);
+  heartbeat();
+  if (!ok) {
+    log.error(cfg.xcueHome, 'index-swap', `${what} in xcue.db.new could not replace xcue.db and is kept for the next `
+      + `pass: ${report.why || 'the swap failed'}`);
+  }
+  return ok;
+}
+
 // A .new left by a --full whose swap failed is swapped in before anything opens xcue.db.
-function swapLeftover(indexDir, say) {
-  const file = newPath(indexDir);
+function swapLeftover(cfg, say) {
+  const file = newPath(cfg.indexDir);
   if (!fs.existsSync(file)) return false;
   if (!buildComplete(file)) {
     removeBuild(file);
     say('xcue index: removed an unfinished xcue.db.new');
     return false;
   }
-  const ok = store.swapIn(indexDir);
+  const ok = swapLogged(cfg, 'the index of an earlier --full');
   say(ok ? 'xcue index: swapped in the index of an earlier --full' : 'xcue index: xcue.db.new still cannot be swapped in');
   return ok;
 }
@@ -1049,9 +1238,29 @@ function runPass(cfg, opts = {}) {
   fs.mkdirSync(indexDir, { recursive: true });
   if (!acquireLock(indexDir)) return emptyResult({ skipped: 'locked', ms: Date.now() - t0 });
   try {
-    const leftover = swapLeftover(indexDir, say);
-    const res = opts.full ? fullPass(cfg, opts, say) : changedPass(cfg, opts, say);
+    const leftover = swapLeftover(cfg, say);
+    const sig = scanSignature(cfg);
+    const outdated = !opts.full && scanOutdated(cfg, sig);
+    // A changed pass on an index built with other secret patterns becomes a rebuild, except with --limit-files (a
+    // rebuild of some files would drop the others); that pass leaves the stored signature, so the next one rebuilds.
+    const rebuild = outdated && !(Number.isInteger(opts.limitFiles) && opts.limitFiles > 0);
+    let res;
+    if (rebuild) {
+      say('xcue index: the secret patterns changed since the index was built; rebuilding it so no chunk they now '
+        + 'catch stays in it');
+      res = fullPass(cfg, opts, say, sig);
+      res.rebuilt = 'secret-patterns';
+      if (res.refused) {
+        // The walk could not see some docs (a source offline): keep the old index current; the next pass tries the
+        // rebuild again.
+        const changed = changedPass(cfg, opts, say, null);
+        res = { ...changed, errors: [...res.errors, ...changed.errors], rebuilt: 'secret-patterns', refused: res.refused };
+      }
+    } else {
+      res = opts.full ? fullPass(cfg, opts, say, sig) : changedPass(cfg, opts, say, outdated ? null : sig);
+    }
     res.swapped = res.swapped || leftover;
+    heartbeat();
     res.sessionsRemoved = seen.cleanup(indexDir, SESSION_MAX_AGE_MS);
     fs.writeFileSync(path.join(indexDir, LAST_FILE), nowIso() + '\n');
     res.ms = Date.now() - t0;
@@ -1122,6 +1331,6 @@ function reindexOrPend(cfg, abs, opts = {}) {
 }
 
 module.exports = {
-  runPass, listPass, indexPath, reindexOrPend, removeDoc, acquireLock, releaseLock, lockHeld, lastPassMs, building,
-  evalSets, addEvalSet, pendingPath,
+  runPass, listPass, indexPath, reindexOrPend, removeDoc, acquireLock, releaseLock, lockHeld, lockInfo, lastPassMs,
+  building, evalSets, addEvalSet, pendingPath, scanSignature, scanOutdated, LOCK_STALE_MS,
 };
