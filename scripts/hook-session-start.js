@@ -12,6 +12,14 @@ const PASS_GAP_MS = 10 * 60 * 1000;
 const TOUCH_SLACK_MS = 1000;
 // The cut item starts this many characters before the cut, so the line holding the cut is included.
 const CUT_OVERLAP = 200;
+// The hook's timeout in hooks/hooks.json. Claude Code stops the hook there, and its line is lost.
+const HOOK_TIMEOUT_MS = 5000;
+// The transcript scan stops this long before the timeout, at the latest: the state is saved twice, the index and
+// the touched files are looked up and the line is printed after it.
+const AFTER_SCAN_MS = 1500;
+// The most the index read waits on a locked index, and what must remain after that wait.
+const BUSY_MAX_MS = 300;
+const AFTER_READ_MS = 700;
 
 function isOff() {
   return String(process.env.XCUE || '').trim().toLowerCase() === 'off';
@@ -19,6 +27,20 @@ function isOff() {
 
 function elapsedMs() {
   return Math.round(performance.now());
+}
+
+// What the transcript scan may take, from the time this process has run: its own budget, less when the process
+// started slowly (a cold disk, a loaded machine), 0 when too little is left. A scan stopped at its budget resumes
+// from its offset at the next compaction.
+function scanBudgetMs(elapsed) {
+  const left = HOOK_TIMEOUT_MS - elapsed - AFTER_SCAN_MS;
+  return Math.max(0, Math.min(require('./lib/transcript').BUDGET_MS, Number.isFinite(left) ? Math.floor(left) : 0));
+}
+
+// How long the index read may wait on a lock: short, and 0 when the timeout is near.
+function busyTimeoutMs(elapsed) {
+  const left = HOOK_TIMEOUT_MS - elapsed - AFTER_READ_MS;
+  return Math.max(0, Math.min(BUSY_MAX_MS, Number.isFinite(left) ? Math.floor(left) : 0));
 }
 
 // ---- the background pass (startup, resume, clear, compact) ----
@@ -63,20 +85,30 @@ function recordProjects(cfg, input) {
 // ---- compact ----
 
 // Indexed file docs the session touched whose file changed more than TOUCH_SLACK_MS after the touch and that were
-// not already reported at that mtime. Newest change first.
-function changedDocs(cfg, state) {
+// not already reported at that mtime. Newest change first. opts.busyTimeout (ms) replaces the store's wait on a
+// locked index; opts.onBusy is called with the error when the index stays locked, and there are no items then (the
+// docs are reported at the next compaction if they still differ).
+function changedDocs(cfg, state, opts = {}) {
   const touched = Object.entries(state.touched || {});
   if (!touched.length) return [];
   const store = require('./lib/store');
-  const db = store.openRead(store.dbPath(cfg));
-  if (!db) return [];
+  let db = null;
   let rows;
   try {
+    db = store.openRead(store.dbPath(cfg));
+    if (!db) return [];
+    if (Number.isFinite(opts.busyTimeout) && opts.busyTimeout >= 0) {
+      db.exec(`PRAGMA busy_timeout=${String(Math.floor(opts.busyTimeout))}`);
+    }
     // One read of the doc paths: a lookup per touched path would scan the table on win32, where the case-folded
     // comparison cannot use the path index.
     rows = db.prepare("SELECT path FROM doc WHERE kind = 'file'").all();
+  } catch (e) {
+    if (!store.isBusy(e)) throw e;
+    if (typeof opts.onBusy === 'function') opts.onBusy(e);
+    return [];
   } finally {
-    db.close();
+    if (db) db.close();
   }
   // Drive letter and other letter case in Claude's tool input can differ from the walk's.
   const fold = process.platform === 'win32' ? (p) => p.toLowerCase() : (p) => p;
@@ -166,7 +198,9 @@ function compact(cfg, input, cwd, hookio, log) {
       // Only paths a pass could index are kept: never a denied one (finding 11).
       // The eval question sets are always denied, as in the indexer (indexer loads no SQLite by itself).
       const always = require('./lib/indexer').evalSets(cfg);
-      transcript.scan(input.transcript_path, state, { cwd, keep: transcript.keeper(cfg, { always }) });
+      const keep = transcript.keeper(cfg, { always });
+      // The budget is taken last, after the config, the state and the keeper are loaded.
+      transcript.scan(input.transcript_path, state, { cwd, keep, budgetMs: scanBudgetMs(elapsedMs()) });
     } catch (e) {
       log.error(cfg.xcueHome, HOOK, e);
     }
@@ -177,7 +211,10 @@ function compact(cfg, input, cwd, hookio, log) {
 
   let items = [];
   try {
-    const changed = cfg.compact.changedSinceRead ? changedDocs(cfg, state) : [];
+    // A locked index means no changed docs this time, never a hook that waits into its timeout.
+    const changed = cfg.compact.changedSinceRead
+      ? changedDocs(cfg, state, { busyTimeout: busyTimeoutMs(elapsedMs()), onBusy: (e) => log.error(cfg.xcueHome, HOOK, e) })
+      : [];
     const cuts = cfg.compact.skillCut ? skillCuts(cfg, state, new Set(changed.map((c) => c.path))) : [];
     // Each kind has its own cap, so many changed docs never crowd out the cut skills, nor these the docs.
     items = changed.slice(0, cap(cfg.compact.maxPaths)).concat(cuts.slice(0, cap(cfg.compact.maxSkillCuts)));
@@ -261,4 +298,4 @@ function fail(err) {
 // Run as a hook; required (by tests) it only exports its parts.
 if (require.main === module) main().catch(fail);
 
-module.exports = { changedDocs, skillCuts, compact };
+module.exports = { changedDocs, skillCuts, compact, scanBudgetMs, busyTimeoutMs, HOOK_TIMEOUT_MS };

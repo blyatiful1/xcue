@@ -351,8 +351,9 @@ test('keySpans: BEGIN to END, a missing END stops at the first line that is not 
     `inline ${BEGIN('')} only in prose`, 'next prose line here',
     BEGIN('EC '), 'QUJD'.repeat(16), 'QUJD'.repeat(16),
   ];
-  assert.deepEqual(secrets.keySpans(lines), [[2, 8], [10, 10], [12, 14]]);
-  assert.deepEqual(secrets.keySpans([`"${BEGIN('')}\\nQUJD\\n${END('')}\\n"`]), [[1, 1]]);
+  const ends = (spans) => spans.map(([s, e]) => [s, e]);
+  assert.deepEqual(ends(secrets.keySpans(lines)), [[2, 8], [10, 10], [12, 14]]);
+  assert.deepEqual(ends(secrets.keySpans([`"${BEGIN('')}\\nQUJD\\n${END('')}\\n"`])), [[1, 1]]);
   assert.deepEqual(secrets.keySpans(['no key here']), []);
 });
 

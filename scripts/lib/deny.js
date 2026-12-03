@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { UNSAFE } = require('./pointer');
 
 // Key stores and credential files by their usual names: SSH keys, KeePass, PKCS#12, PuTTY and Java key stores, and the
 // netrc, PostgreSQL, PyPI and Cloudflare Workers (.dev.vars) credential files.
@@ -44,10 +45,26 @@ let localHosts = null;
 
 // The server names of a UNC path that mean this computer: \\localhost\c$, \\127.0.0.1\c$ (any loopback address, or
 // ::1 as Windows writes it in a UNC name) and \\<its name>\c$ (also with a domain after the name).
+// Also this computer's own network addresses (\\192.168.1.20\e$, or an IPv6 address in its ipv6-literal.net form).
+function ownAddresses() {
+  const out = [];
+  try {
+    for (const list of Object.values(os.networkInterfaces())) {
+      for (const a of list || []) {
+        if (!a || typeof a.address !== 'string') continue;
+        const addr = a.address.toLowerCase();
+        out.push(a.family === 'IPv6' || a.family === 6 ? addr.replace(/:/g, '-').replace(/%/g, 's') + '.ipv6-literal.net' : addr);
+      }
+    }
+  } catch { /* no interfaces to read */ }
+  return out;
+}
+
 function isLocalHost(host) {
   if (!localHosts) {
     const name = os.hostname().toLowerCase();
-    localHosts = new Set(['localhost', '0--1.ipv6-literal.net', name, name.split('.')[0]].filter(Boolean));
+    localHosts = new Set(['localhost', '0--1.ipv6-literal.net', name, name.split('.')[0], ...ownAddresses()]
+      .filter(Boolean));
   }
   return localHosts.has(host) || localHosts.has(host.split('.')[0]) || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
@@ -181,6 +198,26 @@ function memoryPasses(rest, isDir) {
   return isDir || !nameForms(rest[rest.length - 1]).some((f) => f.endsWith('.jsonl'));
 }
 
+// Claude Code's config folder (~/.claude, $CLAUDE_CONFIG_DIR) holds more session data than its projects folder:
+// history.jsonl (every prompt typed), plans, todos, shell snapshots, file history (copies of edited files), debug logs,
+// settings and credentials. As in the projects folder, what users write as docs is allowed rather than the session
+// data denied piece by piece: Markdown files directly in it (CLAUDE.md) and its skills, agents, commands, rules and
+// output-styles folders. The projects folder keeps its own rule (memoryPasses). A config folder that is the home
+// folder itself (CLAUDE_CONFIG_DIR=~) cannot be held to that: there only the known session data is denied.
+const CONFIG_ALLOWED = new Set(['skills', 'agents', 'commands', 'rules', 'output-styles']);
+const CONFIG_SESSION = new Set(['history.jsonl', 'plans', 'todos', 'shell-snapshots', 'file-history', 'session-env',
+  'debug', 'statsig', 'ide', 'paste-cache', 'image-cache', 'telemetry', 'logs', '.credentials.json', 'settings.json',
+  'settings.local.json', '.claude.json']);
+
+// rest: the normalised segments below a config folder. true when the path may pass the always rule.
+function configPasses(rest, isDir, isHome) {
+  if (!rest.length) return isDir;
+  const forms = nameForms(rest[0]);
+  if (isHome) return !forms.some((f) => CONFIG_SESSION.has(f));
+  if (rest.length === 1 && !isDir) return !rest[0].startsWith('.') && forms.every((f) => f.endsWith('.md'));
+  return CONFIG_ALLOWED.has(rest[0]);
+}
+
 // ---- Claude Code's projects folders ----
 
 // Claude Code's config dir is $CLAUDE_CONFIG_DIR when that is set, else ~/.claude (checked in 2.1.334); its projects
@@ -291,7 +328,12 @@ function makeDeny(cfg, opts = {}) {
   const prefixes = (d.prefixes || []).map((p) => segs(absPath(expandHome(p))));
   const allow = (d.allow || []).map((p) => segs(absPath(expandHome(p))));
   // Both projects folders of this environment, and those the hooks recorded from Claude Code's (see recordProjects).
-  const projects = projectsFolders(cfg).flatMap(spellings);
+  const projectsList = projectsFolders(cfg);
+  const projects = projectsList.flatMap(spellings);
+  // The config folders that hold them; projects folders were named <config>/projects (envProjects, recordProjects).
+  const homeN = normPath(os.homedir());
+  const configs = uniqueFolders(projectsList.map((p) => path.dirname(absPath(p))))
+    .flatMap(spellings).map((c) => ({ ...c, home: c.n === homeN }));
   const always = [
     cfg && cfg.xcueHome,
     cfg && cfg.indexDir,
@@ -302,6 +344,13 @@ function makeDeny(cfg, opts = {}) {
   // when no always rule denies it.
   function alwaysOf(absN, isDir) {
     for (const a of always) if (plainUnder(absN, a.n)) return { path: a.show, projects: false };
+    for (const c of configs) {
+      if (!plainUnder(absN, c.n)) continue;
+      const rest = absN === c.n ? [] : absN.slice(c.n.length).split('/').filter((x) => x !== '');
+      // The projects folder below it is decided by the projects rule.
+      if (rest[0] === 'projects') continue;
+      if (!configPasses(rest, isDir, c.home)) return { path: c.show, projects: false, config: true };
+    }
     for (const r of projects) {
       if (!plainUnder(absN, r.n)) continue;
       const rest = absN === r.n ? [] : absN.slice(r.n.length).split('/').filter((x) => x !== '');
@@ -313,6 +362,9 @@ function makeDeny(cfg, opts = {}) {
   // Returns null when allowed, else the name of the rule that denied it.
   // abs: absolute path. rel: path below the source root ("" for the root itself). isDir: folder or file.
   function check(abs, rel, isDir) {
+    // A name with a control, bidi or zero-width character could reach the session as more than a path (a newline in a
+    // git tree name ends the pointer line), so it is never indexed.
+    if (UNSAFE.test(rel) || UNSAFE.test(abs)) return 'unsafeName';
     const absN = normPath(abs);
     if (alwaysOf(absN, isDir)) return 'always';
     const relSegs = rel ? segs(rel) : [];

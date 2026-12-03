@@ -241,7 +241,10 @@ function cmdIndex(argv) {
       : 'new index kept as xcue.db.new');
   }
   // A changed pass that found an index built with other secret patterns rebuilt it (indexer.scanOutdated).
-  if (res.rebuilt === 'secret-patterns') parts.push('rebuilt: the secret patterns changed');
+  if (res.rebuilt === 'secret-patterns') {
+    parts.push(res.rescanned ? 'rescanned in place: the secret patterns changed and a source could not be read'
+      : 'rebuilt: the secret patterns changed');
+  }
   out(`xcue index: ${parts.join(', ')}`);
   for (const b of res.bounds || []) out(`walk bound hit: ${boundText(b)}`);
   if (res.secretHits) out('chunks with a secret pattern were not indexed; xcue doctor counts them, the log names none');
@@ -450,7 +453,9 @@ function sourceAlways(src, deny) {
   for (const p of paths) {
     const at = deny.alwaysDenied(p, src.kind !== 'file');
     if (!at) continue;
-    const what = at.projects ? 'always denied but for the memory folders of its projects' : 'always denied';
+    const what = at.projects ? 'always denied but for the memory folders of its projects'
+      : at.config ? 'Claude Code\'s config folder, where only *.md files directly in it and the skills, agents, '
+        + 'commands, rules and output-styles folders are indexed' : 'always denied';
     return `${paths[0]} is under ${at.path}, which is ${what}, so nothing there is indexed`;
   }
   return null;
@@ -569,6 +574,15 @@ function doctorIndex(r, cfg, store) {
 function doctorPassStats(r, ps) {
   r.line('--', `last pass read: ${pairs(ps.files)}`);
   r.line('--', `denied in the last pass: ${pairs(ps.denied)}`);
+  const denied = ps.denied || {};
+  if (denied.hardlink) {
+    r.line('warn', `${int(denied.hardlink)} files were not indexed because they are hard links (more than one name); `
+      + 'another name of the same file may be in a denied folder. Copy a note you want indexed instead of linking it');
+  }
+  if (denied.unsafeName) {
+    r.line('warn', `${int(denied.unsafeName)} files or folders were not indexed because their name holds a control, `
+      + 'bidi or zero-width character, which could reach the session as more than a path; rename them');
+  }
   const bounds = Array.isArray(ps.bounds) ? ps.bounds : [];
   if (!bounds.length) r.line('ok', 'walk bounds: none hit');
   else {
@@ -695,6 +709,11 @@ function doctorSecrets(r, cfg) {
   if (indexer.scanOutdated(cfg, indexer.scanSignature(cfg))) {
     r.line('warn', 'secret patterns: the index was built with other patterns (or by xcue 0.1.0), so it may still hold '
       + 'chunks they now drop; the next index pass rebuilds it, or run: xcue index');
+  }
+  const rescan = indexer.rescanPending(cfg);
+  if (rescan.length) {
+    r.line('warn', `secret patterns: the docs of ${rescan.join(', ')} were scanned with older patterns and could not `
+      + 'be read when they changed (an offline source); the first index pass that can read them rescans them');
   }
   extra.forEach((src, i) => {
     const res = probePattern(src);
@@ -1072,7 +1091,7 @@ function cmdVerify(argv) {
       };
       for (const h of secrets.scanAll(seg, patterns)) report(c.line_start + countNewlines(seg, h.index), h.pattern);
       const span = spans.find(([s, e]) => c.line_start <= e && c.line_end >= s);
-      if (span) report(Math.max(c.line_start, span[0]), 'private-key');
+      if (span) report(Math.max(c.line_start, span[0]), span[2] || 'private-key');
     }
   }
   for (const f of findings) out(f);

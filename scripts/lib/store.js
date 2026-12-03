@@ -113,6 +113,8 @@ function openWrite(file) {
   const db = new DatabaseSync(file);
   try {
     db.exec('PRAGMA busy_timeout=2000');
+    // Freed pages are zeroed, so the text of a deleted chunk or doc does not stay in the file (indexer purgeDeleted).
+    db.exec('PRAGMA secure_delete=ON');
     db.exec('PRAGMA journal_mode=WAL');
     db.exec('PRAGMA synchronous=NORMAL');
     if (!hasSchema(db)) {
@@ -148,6 +150,7 @@ function openBuild(file) {
     // over would otherwise delete that pass's live journal by name at its next commit. Rollback still works, and a
     // build that crashes is discarded (it has no built_at), so it needs no journal on disk.
     db.exec('PRAGMA journal_mode=MEMORY');
+    db.exec('PRAGMA secure_delete=ON');
     db.exec('PRAGMA synchronous=OFF');
     createSchema(db);
   } catch (e) {

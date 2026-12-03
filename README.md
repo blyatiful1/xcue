@@ -25,7 +25,7 @@ until the next compaction, about 100 times on average. So xcue:
 - injects no fixed text at session start or after a compaction.
 
 A block of fixed text re-injected after every compaction costs more than it saves. xcue only speaks when a prompt
-holds a rare word that the index knows.
+holds a rare word that the index knows, or two words that are rare together.
 
 **What it is not:** no embeddings, model, server or network. No summaries. It never writes to your docs, never
 deletes or expires anything, and never injects doc text. Search is SQLite FTS5 ranked by BM25, the setup that found
@@ -102,7 +102,7 @@ takes its default (a source or list entry with a bad path is dropped).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `indexDir` | `~/.xcue/index` | folder of `xcue.db`, the lock, the pending file and the per-session state |
+| `indexDir` | `~/.xcue/index` | folder of `xcue.db`, the lock, the pending file and the per-session state. Not Claude Code's config folder (`~/.claude`, or `$CLAUDE_CONFIG_DIR`) or a folder in it: that is a config error and the default is used |
 | `scopes` | `[]` | the hook runs only when the session's cwd is under one of these folders |
 | `sources` | `[]` | what is indexed (below) |
 | `include` | `["*.md"]` | file globs for dir and git sources without their own `include` |
@@ -127,6 +127,7 @@ takes its default (a source or list entry with a bad path is dropped).
 | `hook.epochCapChars` | `3000` | after this many characters in an epoch, only exact id matches are sent |
 | `hook.budget` | `300000` | postings an OR query may touch; the rarest forms are taken first. Words found in most chunks make a query slower; lower this if `xcue eval --prompts` shows a slow hook |
 | `hook.rareDf` | `0.01` | a form is rare when it is in at most max(20, this share of all chunks) chunks |
+| `hook.rarePair` | `true` | when no prompt word is rare alone, two words that are each in at most four times that many chunks count as rare together if at least one and at most that many chunks hold both; the hook then points only at chunks holding both |
 | `hook.maxPromptChars` | `4000` | only the start of a long prompt is read |
 | `hook.notifications` | `"off"` | `"on"` searches background-task notifications too |
 | `hook.skipTags` | `["task-notification"]` | prompts starting with one of these tags are skipped |
@@ -152,7 +153,15 @@ takes its default (a source or list entry with a bad path is dropped).
 
 Files are read as UTF-8, or as UTF-16LE when they start with its byte order mark, as Claude Code's Read does, so line
 numbers match. A pass never deletes docs it could not see: those beyond a walk bound, in a folder it could not read,
-under a root that is missing (an unmounted drive) or in a git source whose listing failed.
+under a root that is missing (an unmounted drive), of a file source whose folder is missing, or in a git source whose
+listing failed. The prompt hook, `find`, the post-edit hook and the pending drain keep those docs too: a hit under a
+missing root is not taken for a deleted file.
+
+**Names and links that are never indexed** (rules `unsafeName` and `hardlink` in the deny counts; `doctor` warns):
+a file or folder whose name holds a control character (a newline included, which a git tree name may hold), DEL,
+a line or paragraph separator, or a bidi or zero-width character, since it could reach the session as more than a
+path; and a file with more than one name (a hard link), since its other name may be a transcript or a `.env` in a
+denied folder, which no path rule can see. Copy a note you want indexed instead of linking it.
 
 **Default deny entries** (`deny.useDefaults: false` drops them): `nameAny` `*secret*`, `*transcript*`, `*sealed*`;
 `dirNames` `secrets`, `keys`, `.git`, `node_modules`, `tmp`, `build`, `archive*`, `backup*`; `fileNames` `.env*`,
@@ -163,8 +172,12 @@ A `nameAny` glob tests every path segment, so `sealed-bid.md` and anything in a 
 `"deny": {"useDefaults": false}` and list again in `nameAny`, `dirNames` and `fileNames` the defaults you keep.
 
 **Always denied**, whatever the config says: `XCUE_HOME`, the index folder, every question set named in
-`xcue eval`, and `~/.claude/projects` and `$CLAUDE_CONFIG_DIR/projects` (session transcripts and all other session
-data) except their memory folders. Below such a projects folder only `<project>/memory` and what is under it is
+`xcue eval`, Claude Code's config folders (`~/.claude` and `$CLAUDE_CONFIG_DIR`) except Markdown files directly in
+them (`CLAUDE.md`) and their `skills`, `agents`, `commands`, `rules` and `output-styles` folders, so `history.jsonl`,
+`plans`, `todos`, file history, settings and whatever Claude Code adds later stay out; and in them `projects`
+(session transcripts and all other session data) except its memory folders. A config folder that is the home folder
+itself (`CLAUDE_CONFIG_DIR=~`) only loses the known session data (`history.jsonl`, `plans`, `todos`, `file-history`,
+settings and the like). Below such a projects folder only `<project>/memory` and what is under it is
 indexed, minus `.jsonl` files, `memory/logs`, `memory/sessions`, `memory/proposals` (reserved by Claude Code) and
 names starting with a dot; `memory/team` (team memory) is included. `deny.allow` cannot lift the rest. The other deny
 rules, the secret scan and e-mail masking apply inside memory as everywhere. Always-denied folders are matched by
@@ -209,20 +222,31 @@ is indexed one top-level item per unit, all dated by the stamp; the rule applies
 `stampWithin` lines. A rule may also name a `source`.
 
 **Secrets.** Before a chunk is stored, its title, heading and text are scanned for key-shaped secrets: private
-keys, GitHub (personal, fine-grained, OAuth and app tokens), Anthropic, OpenAI (project, service-account and admin
-keys included), AWS, Slack, Google API keys and OAuth client secrets, `client_secret` values, JWTs, Stripe, Riot,
-Hugging Face, Discord bot, GitLab, npm, PyPI, SendGrid, Telegram bot and xAI keys (22 patterns, each starting at a
-token boundary). A hit drops the chunk and records the doc, line and pattern name, never the value. A chunk inside a
-private-key block is dropped too, even when none of its lines looks like a key. Prose that only names a key format
-stays findable. `secrets.extra` adds your own patterns.
+keys (PEM of any kind and OpenPGP `PRIVATE KEY BLOCK`), PuTTY key files, minisign and rsign (Tauri updater) secret
+keys and their base64 form, GitHub (personal, fine-grained, OAuth and app tokens), Anthropic, OpenAI (project,
+service-account and admin keys included), AWS, Slack tokens and webhook URLs, Discord bot tokens and webhook URLs,
+Google API keys and OAuth client secrets, `client_secret` values (also URL-encoded), JWTs, Stripe keys and webhook
+secrets (`whsec_`), Supabase secret keys (`sb_secret_`), Riot, Hugging Face, GitLab, npm, PyPI, SendGrid, Telegram
+bot and xAI keys (29 patterns). A prefix must start a token: it may follow a space or punctuation, a URL-encoded
+character (`key%3Dsk-...`), a JSON or C escape (`\nsk-...`, `\u003dsk-...`) or Markdown underscores (`__sk-...__`),
+but not a letter or digit. A hit drops the chunk and records the doc, line and pattern name, never the value. A chunk
+inside a key block is dropped too, even when none of its lines looks like a key: a PEM or OpenPGP block from BEGIN to
+END, a PuTTY key from its first line to `Private-MAC`, a minisign key's comment line and the key line after it.
+Prose that only names a key format stays findable. `secrets.extra` adds your own patterns.
 
 **When the patterns change** (an upgrade that adds key shapes, such as 0.1.0 to 0.1.1, or an edit of
 `secrets.extra`), the next index pass rebuilds the index, because unchanged docs are not read again and would keep
 chunks the new patterns drop. The index stores a signature of the patterns it was built with; a changed pass that
 finds another one, or none (an index built by 0.1.0), runs as `--full`, and searches use the old index until the new
-one is swapped in. If a source is offline, the rebuild waits for the next pass and the changed pass runs as usual.
-`doctor` warns until the rebuild is done; to do it at once, run `xcue index`. Docs that the new default deny entries
-cover are removed by the next pass.
+one is swapped in. If a source is offline, a rebuild would drop its docs, so instead every doc that can be read is read
+and scanned again in place, and the offline sources are listed in the index and read again in full by the first pass
+that can read them. `doctor` warns until the rebuild is done and while a source is listed; to do it at once, run
+`xcue index`. Docs that the new default deny entries cover are removed by the next pass.
+
+**Deleted text.** The full-text index only marks a deleted chunk as deleted; its terms stay as bytes in the index
+segments until they are merged. A pass that finds chunks deleted since the last one (by itself, the post-edit hook or
+a query-time refresh) merges the segments, and the index zeroes freed pages (`secure_delete`) and truncates its WAL
+after, so a value edited out of a doc, or a deleted doc, leaves no trace in `xcue.db` after the next pass.
 
 ## Scopes and privacy
 
@@ -238,7 +262,12 @@ decision. The index, the logs and the config stay on your machine.
 - At most `hook.k` (3) pointers, one per doc, at most `hook.maxChars` (500) characters.
 - A pointer is a path and a 1-based line range, nothing else. Paths are relative to the session's cwd when the doc
   is under it, else absolute. A git doc reads `<repo>@<ref>:<relpath>:<first>-<last>` and is opened with
-  `git -C <repo> show <ref>:<relpath>`.
+  `git -C '<repo>' show '<ref>:<relpath>'`, both arguments in single quotes: a file name may hold `$(...)` or
+  backticks, which a shell runs inside double quotes.
+- A path holding anything but letters, digits and `. _ - / \ : @ ~ + , = # % ( ) [ ] { }` (a space, a quote, `$`,
+  `;`, the separator `·`) is shown in backticks, `` `notes/My notes.md`:3-9 ``, so its end is visible and a file name
+  cannot pass for more pointers or for text. A control or bidi character, which only an index built before 0.1.2 can
+  hold, is shown as `\uXXXX`.
 - No pointer is repeated within an epoch. After `hook.epochCapChars` characters only exact id matches (a version,
   an id, a path) are sent.
 - No prompt is searched twice within an epoch: a prompt already searched (the same text after trimming and
@@ -248,8 +277,8 @@ decision. The index, the logs and the config stay on your machine.
   dropped first): an HMAC-SHA256 of the prompt under a random salt the session file keeps, so the same prompt has
   other keys in other sessions and no precomputed table of short prompts matches them. A compaction or `/clear`
   starts a new epoch and clears the list; the salt stays for the session.
-- Silence is normal: no searchable words, no rare word, no hit, only hits already given, a repeated prompt, or an FTS
-  error (logged).
+- Silence is normal: no searchable words, no rare word and no rare pair of words, no hit, only hits already given, a
+  repeated prompt, or an FTS error (logged).
 - Numbers are plain integers, never locale-formatted.
 
 Which prompts are searched:
@@ -279,7 +308,9 @@ path, and as the walk never through a link or junction below the source root) pl
 skills; older entries that fail this are dropped at the next compaction. The
 first scan of a transcript reads at most its last 64 MB, so the hook stays within its 5 s timeout; reads before that
 are no candidates, and the compact record in `pointers.jsonl` then carries `scanSkipped`, the number of bytes never
-read.
+read. The scan takes at most 3 of the hook's 5 seconds, less when the hook started late, and the index read waits at
+most 300 ms on a locked index; when the index stays locked the changed docs are left for the next compaction, and
+the new epoch is saved either way.
 
 **Explicit search** (`xcue find`, `/xcue:find`): ranked hits with heading and a 600-character snippet, both read
 live from the file, then scanned for secrets (the patterns plus private-key blocks over the range) and e-mail masked
@@ -348,13 +379,16 @@ so `npm test` never starts the Claude binary.
 ## Keeping the index fresh
 
 1. **On edit:** when Claude writes or edits an indexed file (Write, Edit, MultiEdit), the post-edit hook reindexes
-   it inline. If the index is busy, the path goes to `<indexDir>/pending` and the next pass takes it.
+   it inline. If the index is busy, or the file is over 8 MB, the path goes to `<indexDir>/pending` and the next pass
+   takes it.
 2. **At session start and after a compaction** (`startup`, `resume`, `clear`, `compact`): a background
    `xcue index --changed --quiet`, unless one is running (`index.lock`) or one ended less than 10 minutes ago. On
    `compact` it starts after the new epoch is saved and the compact line is printed. A session that runs for weeks
    starts few sessions but compacts often, so files written by shell commands or other processes are found within
    one epoch. A running pass refreshes its lock's modified time at least every 30 s (a heartbeat); a lock without a
    heartbeat for 10 minutes, or whose process is gone, is stale and the next pass replaces it.
+   A pass also removes session files not written for 7 days from `<indexDir>/sessions`: only files named and shaped
+   as xcue writes them, so another program's files there are left alone.
 3. **At query time:** the files of the hits about to be shown are checked; a changed file is reindexed and the query
    runs again, a file that is gone is dropped. `find` reindexes a changed file of any size, the prompt hook only
    under 1 MB, to stay within its latency budget. After a refresh changes the index, the hits now shown are checked
@@ -391,8 +425,8 @@ is retried up to 10 times within about 2 s, and if it still fails the new index 
 Decide first what number would change a decision.
 
 **Pointer log.** `<XCUE_HOME>/logs/pointers.jsonl` gets one JSON line per in-scope hook call, silent or not: the time
-(UTC), session id, epoch, prompt kind, silence reason, the number of query forms and rare forms, each pointer (path,
-lines, rank), characters injected, latency and the A/B arm. A record of the A/B off arm has 0 characters injected and
+(UTC), session id, epoch, prompt kind, silence reason, the number of query forms and rare forms (and `pair: 2` when a
+word pair was the rare evidence), each pointer (path, lines, rank), characters injected, latency and the A/B arm. A record of the A/B off arm has 0 characters injected and
 the length of the line it would have given as `wouldChars`. A prompt record may carry the silence reason `repeat`;
 a compact record carries `scanSkipped` when the first transcript scan skipped bytes. It never holds prompt words.
 Errors go to `<XCUE_HOME>/logs/xcue.log`; FTS errors are logged as `fts-error`, a failed `--full` swap as
@@ -411,7 +445,8 @@ that doc, or a Bash command naming it, after the call that gave it and before th
 ```
 
 A hit counts when its path ends with the answer path and, when lines are given, the ranges overlap. It reports
-recall and MRR at k=8 and k=3, and the hook policy as right, silent or wrong. The file is denied from then on and
+recall and MRR at k=8 and k=3, and the hook policy as right, silent or wrong; questions where no word was rare alone
+and a word pair was are counted apart (`rare only as a word pair`) and marked `(pair)`. The file is denied from then on and
 dropped from the index, because a question set holds its questions word for word next to their answers. Add a
 second set written from real prompts, not from the files.
 
@@ -427,9 +462,10 @@ xcue miss "how is a release tagged?" notes/HOWTO-RELEASE.md:12-30 "grep for tag"
 (`.jsonl`): how often it would speak by prompt kind, characters per epoch, and search and hook-process latency. As
 the hook does, it stays silent for a prompt whose folder is outside every scope (`out-of-scope`); a prompt with no
 known folder counts as in scope. It applies the repeat rule per epoch: a `repeat` is neither searched nor timed. It
-reads scheduled-task fires from the transcripts and reports them under the kind `scheduled`; they are searched as the
-hook searches them (the hook logs them as kind `prompt`, since its input cannot tell them apart). Keep such extracts
-local.
+reads scheduled-task fires from the transcripts and reports them under the kind `scheduled`, once per fire (the
+transcript's `scheduled_task_fire` system row is not a prompt); they are searched as the hook searches them (the hook
+logs them as kind `prompt`, since its input cannot tell them apart). It also counts the searched prompts that were
+rare only as a word pair and how many of them spoke. Keep such extracts local.
 
 The dry run uses today's index, so it can point at docs that did not exist, or were not dated so, when a prompt was
 sent. The line `docs dated after their prompt: N of G pointers, on M prompts` counts pointers on docs whose date

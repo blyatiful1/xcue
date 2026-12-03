@@ -542,8 +542,9 @@ test('session files older than 7 days are removed', (t) => {
   fs.mkdirSync(dir, { recursive: true });
   const oldF = path.join(dir, 'old.json');
   const newF = path.join(dir, 'new.json');
-  fs.writeFileSync(oldF, '{}');
-  fs.writeFileSync(newF, '{}');
+  // Real session states: a pass removes only files xcue wrote (0.1.2).
+  const seen = require('../scripts/lib/seen');
+  for (const id of ['old', 'new']) seen.save(e.cfg.indexDir, seen.load(e.cfg.indexDir, id));
   setMtime(oldF, Date.now() - 8 * 24 * 3600 * 1000);
   const r = e.pass();
   assert.equal(r.sessionsRemoved, 1);
