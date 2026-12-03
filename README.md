@@ -102,7 +102,7 @@ takes its default (a source or list entry with a bad path is dropped).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `indexDir` | `~/.xcue/index` | folder of `xcue.db`, the lock, the pending file and the per-session state. Not Claude Code's config folder (`~/.claude`, or `$CLAUDE_CONFIG_DIR`) or a folder in it: that is a config error and the default is used |
+| `indexDir` | `~/.xcue/index` | folder of `xcue.db`, the lock, the pending file and the per-session state. Not Claude Code's config folder (`~/.claude`, or `$CLAUDE_CONFIG_DIR`) or a folder in it: that is a config error, and `<XCUE_HOME>/index` is used (`~/.xcue/index` when `XCUE_HOME` is inside that folder too; the error names the folder used) |
 | `scopes` | `[]` | the hook runs only when the session's cwd is under one of these folders |
 | `sources` | `[]` | what is indexed (below) |
 | `include` | `["*.md"]` | file globs for dir and git sources without their own `include` |
@@ -157,13 +157,16 @@ under a root that is missing (an unmounted drive), of a file source whose folder
 listing failed. The prompt hook, `find`, the post-edit hook and the pending drain keep those docs too: a hit under a
 missing root is not taken for a deleted file. When a folder is gone for good, `xcue doctor` names the source and how
 many docs the index keeps of it; `xcue index --forget <source>` removes them (their text is merged out of `xcue.db`),
-and then remove the source from the config.
+and then remove the source from the config. Both count only the source's own docs: those stored under its name (or a
+name its `sourceByName` map gives) that its walk would take, so a non-recursive source above other sources, or an
+outer source around a nested one, never takes theirs.
 
 **Names and links that are never indexed** (rules `unsafeName` and `hardlink` in the deny counts; `doctor` warns):
 a file or folder whose name holds a control character (a newline included, which a git tree name may hold), DEL,
 a line or paragraph separator, a format character (bidi controls, zero-width characters, the joiners ZWJ and ZWNJ,
 the soft hyphen, U+180E, and the tag characters U+E0000 to U+E007F, which spell ASCII text invisibly), a variation
-selector, a Hangul filler, or a private-use or unassigned code point, since it could reach the session as more than a
+selector, a Hangul filler, any other default-ignorable code point (U+034F, U+17B4, U+17B5, U+180B to U+180F), or a
+private-use or unassigned code point, since it could reach the session as more than a
 path or as text no one sees; and a file with more than one name (a hard link), since its other name may be a
 transcript or a `.env` in a denied folder, which no path rule can see. Names with emoji sequences or Persian text often
 hold a joiner, so they are refused too; rename such a file to index it. Copy a note you want indexed instead of
@@ -182,7 +185,11 @@ A `nameAny` glob tests every path segment, so `sealed-bid.md` and anything in a 
 `xcue eval`, Claude Code's config folders (`~/.claude` and `$CLAUDE_CONFIG_DIR`) except Markdown files directly in
 them (`CLAUDE.md`) and their `skills`, `agents`, `commands`, `rules` and `output-styles` folders, so `history.jsonl`,
 `plans`, `todos`, file history, settings and whatever Claude Code adds later stay out; and in them `projects`
-(session transcripts and all other session data) except its memory folders. A config folder that is the home folder
+(session transcripts and all other session data) except its memory folders. A config folder no session recorded
+(another `CLAUDE_CONFIG_DIR`, a copy on another drive) is known by its shape when a walk meets it: `history.jsonl`
+beside a `projects` folder, or a `projects` folder whose project folders hold a transcript (`<uuid>.jsonl`) beside its
+session folder; the same rules hold for it, and the pass records it for the hooks. A walk that starts inside a
+projects folder knows a project folder the same way and reads only its memory folder. A config folder that is the home folder
 itself (`CLAUDE_CONFIG_DIR=~`) only loses the known session data (`history.jsonl`, `plans`, `todos`, `file-history`,
 settings and the like). Below such a projects folder only `<project>/memory` and what is under it is
 indexed, minus `.jsonl` files, `memory/logs`, `memory/sessions`, `memory/proposals` (reserved by Claude Code) and
@@ -236,18 +243,31 @@ OpenAI (project, service-account and admin keys included), OpenRouter, Groq, AWS
 Discord bot tokens and webhook URLs (also with an API version), Google API keys and OAuth client secrets,
 `client_secret` values (also URL-encoded), JWTs, Stripe keys and webhook secrets (`whsec_`), Supabase secret keys
 (`sb_secret_`) and personal access tokens (`sbp_`), Riot, Hugging Face, GitLab, npm, PyPI, SendGrid, Telegram bot,
-xAI and ntfy (`tk_`) tokens, and passwords in URLs (`scheme://user:password@host`; placeholders such as `password`,
-`changeme`, `<password>`, `$VAR`, `${VAR}`, `{{...}}`, `xxxx`, `****`, an upper-case name or the user name again are
-not hits, so `postgres://user:password@localhost/db` stays findable) (38 patterns). A prefix must start a token: it
+xAI and ntfy (`tk_`) tokens, Google OAuth access (`ya29.`) and refresh (`1//0`) tokens, Resend keys (`re_`), Telegram
+bot tokens in their API URL (`/bot<id>:<token>/`), the body of an OpenSSH private key without its BEGIN line,
+`Authorization: Bearer` tokens that look random and `Basic` user:password values, passwords in URLs
+(`scheme://user:password@host`; placeholders such as `password`, `changeme`, `<password>`, `$VAR`, `${VAR}`,
+`{{...}}`, `xxxx`, `****`, an upper-case name or the user name again are not hits, so
+`postgres://user:password@localhost/db` stays findable; a word with a capital or digits, such as `Password1` or
+`Supersecret2024`, is a password), and any value assigned to a credential-like name, whatever its format
+(`BETTER_AUTH_SECRET=...`, `"clientSecret": "..."`, `CLOUDFLARE_API_TOKEN=...`, `password2 = ...` in an rclone dump,
+`aws_secret_access_key = ...`, `_authToken=...`, `session_token=...`): a name ending in secret, password, passwd,
+passphrase, token, API key, access key, private key, auth key or pass, then `=`, `:`, `=>` or `:=`, then a value of at
+least 12 characters (8 for a password) that looks random; a reference (`process.env.X`, `${VAR}`, `<...>`), a name
+(`generateRandomToken`, `github_token_v2`), a number, a date, a version, a path or a placeholder is not one (46
+patterns). A key is also found when it is written so that no pattern sees it as it stands: with an HTML entity, `%`,
+`\u`, `\x` or quoted-printable encoding in it, with an invisible character or fullwidth letters in it, wrapped over two
+lines, or in base64; such text is scanned again decoded. A prefix must start a token: it
 may follow a space or punctuation, a URL-encoded character, also encoded twice (`key%3Dsk-...`, `key%253Dsk-...`), a
 quoted-printable `=3D`, a JSON or C escape (`\nsk-...`, `\u003dsk-...`, `\"`) or Markdown underscores
 (`__sk-...__`), but not a letter or digit. A distinctive prefix (`ghp_`, `sk-ant-`, `glpat-`, `AKIA` and the like)
 may also follow `-` or `_`, so `deploy-ghp_...` and `MY_KEY_sk-ant-...` are caught; a short one (plain `sk-`, `SG.`,
 `tk_`, Discord and Telegram bot tokens) may not, so `task-...` and `risk_...` names stay findable. A hit drops the
 chunk and records the doc, line and pattern name, never the value. A chunk inside a key block is dropped too, even
-when none of its lines looks like a key: a PEM or OpenPGP block or an ssh.com key from BEGIN to END, a PuTTY key from
-its first line to `Private-MAC`, a minisign key's comment line and the key line after it, and a wrapped base64 key
-from its first line through the pure base64 lines after it. A block quoted in Markdown (`> ` before every line) is one
+when none of its lines looks like a key: a PEM or OpenPGP block or an ssh.com key from BEGIN to END, a PEM body above
+an END line without its BEGIN line, a PuTTY key from its first line to `Private-MAC`, a minisign key's comment line and
+the key line after it, and a wrapped base64 key (also a bare OpenSSH body) from its first line through the pure base64
+lines after it. A block quoted in Markdown (`> ` before every line) is one
 block.
 Prose that only names a key format stays findable. `secrets.extra` adds your own patterns.
 
@@ -379,12 +399,12 @@ xcue eval [<file>] [--misses] [--prompts <file> [--before-prompt]] [--json]
 | Command | Does |
 |---|---|
 | `init` | writes the config template to `XCUE_HOME`; `--force` overwrites an existing config |
-| `index` | updates the index (`--changed`, the default), rebuilds it into `xcue.db.new` and swaps it in (`--full`; the old index is kept when the walk could not see every doc it holds; when the swap fails, `.new` is kept and swapped in by the next pass), or prints what a pass would read with the deny counts per rule and reads nothing (`--list`); `--limit-files N` indexes at most N files as a trial run and keeps the docs not seen (with `--changed` only); `--forget <source>` removes every doc of a source whose folder is gone for good (a pass keeps them, and `--full` refuses to drop them), also of a source no longer in the config |
+| `index` | updates the index (`--changed`, the default), rebuilds it into `xcue.db.new` and swaps it in (`--full`; the old index is kept when the walk could not see every doc it holds; when the swap fails, `.new` is kept and swapped in by the next pass), or prints what a pass would read with the deny counts per rule and reads nothing (`--list`; a path whose name holds a key is shown as `[path withheld: ...]`); `--limit-files N` indexes at most N files as a trial run and keeps the docs not seen (with `--changed` only); `--forget <source>` removes every doc of a source whose folder is gone for good (a pass keeps them, and `--full` refuses to drop them), also of a source no longer in the config |
 | `find` | ranked hits (default 8) with heading and snippet; `--exact` needs every word as a whole token; `--path` matches part of the path, case-insensitively, with `/` or `\` |
 | `doctor` | Node and SQLite versions, FTS5 and tokenizer check, config errors and warnings, scopes, missing sources, sources that are links, git sources whose `repo` is not the top folder or whose `ref` names no commit, sources under an always-denied path (warn, naming it), a note on sources at or above Claude Code's projects folders that only their memory folders are indexed (naming each projects folder the source holds), an `info` line when a projects folder the hooks recorded is not the one this environment's `CLAUDE_CONFIG_DIR` names, a warning for a non-recursive source at the projects folder or a project folder (it reads nothing), index size and age, doc and chunk counts, sources whose folder is missing while the index keeps their docs (with the count and the `index --forget` command), deny counts, walk bounds hit, the files each record and header rule matched, FTS error count, the index lock (free, or held by which pid since when and its last heartbeat, or stale), `secrets.extra` patterns that are invalid, match the empty string or are slow, an index built with other secret patterns than the current ones (the next pass rebuilds it), hook latency of a sample query, the skill-cut size against the installed Claude Code; `--names` lists weak doc names |
 | `verify` | checks every stored doc against the current deny rules and re-reads every indexed line range to scan it for secrets, and flags a range that overlaps a private-key block; prints doc, lines and pattern, never the value; a doc it cannot read fails the check, one deleted since the last pass is only listed |
 | `stats` | from the pointer log and the transcripts: calls and how often the hook spoke per prompt kind, silence reasons, characters per epoch, pointers opened, latency, A/B arms |
-| `miss` | appends `YYYY-MM-DD \| question \| path:lines \| how found` to `<XCUE_HOME>/MISSES.md` |
+| `miss` | appends `YYYY-MM-DD \| question \| path:lines \| how found` to `<XCUE_HOME>/MISSES.md`; refuses (and writes nothing) when an argument holds what the secret scan takes for a key |
 | `eval` | retrieval eval of a question set; `--misses` reruns `MISSES.md`; `--prompts` dry-runs the hook over real prompts; `--before-prompt` (with `--prompts`) skips docs dated after each prompt |
 
 Exit codes: 0 success, 1 findings (`verify`, also when it could not read a doc; a `FAIL` in `doctor`) or errors,
@@ -411,10 +431,14 @@ so `npm test` never starts the Claude binary.
    A pass also removes session files not written for 7 days from `<indexDir>/sessions`: only files named and shaped
    as xcue writes them, so another program's files there are left alone.
 3. **At query time:** the files of the hits about to be shown are checked; a changed file is reindexed and the query
-   runs again, a file that is gone is dropped. `find` reindexes a changed file of any size, the prompt hook only
-   under 1 MB, to stay within its latency budget. After a refresh changes the index, the hits now shown are checked
-   as well, for up to 3 rounds. If the index is busy or a `--full` rebuild is running, the paths go to
-   `<indexDir>/pending` instead; a prompt never waits on a pass.
+   runs again, a file that is gone is dropped, and so is one that became a hard link or whose path now goes through
+   a link or junction (a folder swapped for one keeps the file's size and time). `find` reindexes a changed file of
+   any size, the prompt hook only under 1 MB, to stay within its latency budget. After a refresh changes the index,
+   the hits now shown are checked as well, for up to 3 rounds. If the index is busy or a `--full` rebuild is running,
+   the paths go to `<indexDir>/pending` instead; a prompt never waits on a pass. The prompt hook reindexes for at most
+   1.5 s and queues the rest; it does not show a hit whose file changed and was not reindexed (the time was up, the
+   index was busy or being rebuilt), and it checks the hits the last round moved into the shown ones before showing
+   them. Silence costs less than a pointer to text that moved.
 4. **Optional scheduled run**, which the plugin never installs:
 
    cron (Linux, macOS), with absolute paths because cron's `PATH` is short:

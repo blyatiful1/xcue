@@ -24,6 +24,9 @@ const PAIR_WORDS = 3;
 const REFRESH_MAX_BYTES = 1024 * 1024;
 const REFRESH_BUSY_MS = 50;
 const REFRESH_ROUNDS = 3;
+// The prompt hook's freshness work stops reindexing after this long (its timeout is 5 s); what is left goes to the
+// pending list, and its hits are not shown.
+const REFRESH_BUDGET_MS = 1500;
 const FIND_K = 8;
 const SNIPPET_CHARS = 600;
 const TYPO_MIN_LETTERS = 5;
@@ -363,8 +366,11 @@ function search(db, cfg, text, opts = {}) {
 // ---- query-time freshness (section 5.8, item 3) ----
 
 // Paths among the hits whose file changed since indexing (under maxBytes) or is gone. A file under a source root that
-// is missing (a drive that dropped out) is not gone: the index keeps it, as a pass does, and it is not checked.
+// is missing (a drive that dropped out) is not gone: the index keeps it, as a pass does, and it is not checked. A file
+// that became hard-linked, or whose path now goes through a link or junction (a folder swapped for one keeps the
+// file's size and time), is stale at any size: a pass would not read it, and the refresh removes its doc.
 function staleFiles(cfg, hits, maxBytes) {
+  const walk = require('./walk');
   const out = [];
   for (const h of hits) {
     if (h.kind !== 'file' || !h.path) continue;
@@ -372,10 +378,10 @@ function staleFiles(cfg, hits, maxBytes) {
     try {
       st = fs.lstatSync(h.path);
     } catch (e) {
-      if ((e.code === 'ENOENT' || e.code === 'ENOTDIR') && !require('./walk').missingRoot(cfg, h.path)) out.push(h.path);
+      if ((e.code === 'ENOENT' || e.code === 'ENOTDIR') && !walk.missingRoot(cfg, h.path)) out.push(h.path);
       continue;
     }
-    if (!st.isFile()) {
+    if (!st.isFile() || walk.hardLinked(st) || !walk.linkFree(cfg, h.path)) {
       out.push(h.path);
       continue;
     }
@@ -395,41 +401,53 @@ function pend(cfg, indexer, paths) {
   }
 }
 
-// Reindexes or removes stale hits inline. true when the index changed, so the search should run again. maxBytes: the
-// largest changed file reindexed inline (default: any size).
-function refresh(cfg, hits, maxBytes = Infinity) {
+// Reindexes or removes stale hits inline. {changed, deferred}: changed when the index changed, so the search should
+// run again; deferred, the stale paths left for the pending list (the deadline passed, the index was busy or being
+// rebuilt), whose hits still show what was indexed: find shows them (it reads the live text), the hook drops them. maxBytes: the largest changed file reindexed inline (default: any
+// size). deadline: a Date.now() after which no file is reindexed.
+function refresh(cfg, hits, maxBytes = Infinity, deadline = Infinity) {
   const todo = staleFiles(cfg, hits, maxBytes);
-  if (!todo.length) return false;
+  if (!todo.length) return { changed: false, deferred: [] };
   const indexer = require('./indexer');
   // A --full build is about to swap its own file in; writes to xcue.db now would be lost.
-  if (indexer.building(cfg.indexDir)) {
+  if (indexer.building(cfg.indexDir) || Date.now() >= deadline) {
     pend(cfg, indexer, todo);
-    return false;
+    return { changed: false, deferred: todo };
   }
   let db = null;
   let changed = false;
+  let deferred = [];
   try {
     db = store.openWrite(store.dbPath(cfg));
     db.exec(`PRAGMA busy_timeout=${REFRESH_BUSY_MS}`);
-    for (const p of todo) {
-      const status = indexer.indexPath(db, cfg, p);
+    for (let i = 0; i < todo.length; i++) {
+      if (Date.now() >= deadline) {
+        deferred = todo.slice(i);
+        pend(cfg, indexer, deferred);
+        break;
+      }
+      const status = indexer.indexPath(db, cfg, todo[i]);
       if (status !== 'unchanged' && status !== 'skipped') changed = true;
     }
   } catch (e) {
     // A busy index only means the hit stays as indexed until the pending path is drained.
-    if (store.isBusy(e)) pend(cfg, indexer, todo);
-    else log.error(cfg.xcueHome, 'query-refresh', e);
+    if (store.isBusy(e)) {
+      pend(cfg, indexer, todo);
+      deferred = todo;
+    } else log.error(cfg.xcueHome, 'query-refresh', e);
   } finally {
     if (db) db.close();
   }
-  return changed;
+  return { changed, deferred };
 }
 
 // opts as search, plus fresh (false: no freshness check) and shown(res) → the hits the caller will show, whose files
 // are the ones checked (default: the first k). The prompt hook passes its seen-set and epoch-cap choice.
 // A refresh can move other hits into the shown ones, so they are checked in turn, for a few rounds. find reindexes a
 // changed file of any size, since it prints the file's text; the hook, which prints only pointers within a latency
-// budget, only files under 1 MB.
+// budget, only files under 1 MB, and only for REFRESH_BUDGET_MS. In the hook, a hit whose file is stale but was not
+// reindexed (the budget ran out, the index was busy) is dropped, and so is one the last round moved into the shown hits
+// that a stat finds stale: the hook never points at a file it has not looked at since the search.
 function run(cfg, text, opts = {}) {
   const mode = opts.mode === 'hook' ? 'hook' : 'find';
   const db = store.openRead(store.dbPath(cfg));
@@ -439,15 +457,36 @@ function run(cfg, text, opts = {}) {
     if (opts.fresh === false || log.isDry()) return res;
     const k = Number.isInteger(opts.k) && opts.k > 0 ? opts.k : mode === 'hook' ? hookOpts(cfg).k : FIND_K;
     const maxBytes = mode === 'hook' ? REFRESH_MAX_BYTES : Infinity;
+    const deadline = mode === 'hook' ? Date.now() + (Number.isFinite(opts.budgetMs) ? opts.budgetMs : REFRESH_BUDGET_MS)
+      : Infinity;
+    const shownOf = (r) => {
+      const top = typeof opts.shown === 'function' ? opts.shown(r) : r.hits.slice(0, k);
+      return Array.isArray(top) ? top.filter(Boolean) : [];
+    };
     const checked = new Set();
+    const stale = new Set();
     for (let round = 0; round < REFRESH_ROUNDS && res.hits.length; round++) {
-      const top = typeof opts.shown === 'function' ? opts.shown(res) : res.hits.slice(0, k);
-      const todo = Array.isArray(top) ? top.filter((h) => h && !checked.has(h.path)) : [];
+      const todo = shownOf(res).filter((h) => !checked.has(h.path));
       if (!todo.length) break;
       for (const h of todo) checked.add(h.path);
-      if (!refresh(cfg, todo, maxBytes)) break;
+      const r = refresh(cfg, todo, maxBytes, deadline);
+      for (const p of r.deferred) stale.add(p);
+      if (!r.changed) break;
       res = search(db, cfg, text, opts);
     }
+    if (mode !== 'hook') return res;
+    // Unchecked shown hits after the last round: stat only, no reindex. Each pass drops at least one hit or ends.
+    for (;;) {
+      if (stale.size) res = { ...res, hits: res.hits.filter((h) => !stale.has(h.path)) };
+      const todo = shownOf(res).filter((h) => !checked.has(h.path));
+      if (!todo.length) break;
+      for (const h of todo) checked.add(h.path);
+      const found = staleFiles(cfg, todo, maxBytes);
+      if (!found.length) break;
+      pend(cfg, require('./indexer'), found);
+      for (const p of found) stale.add(p);
+    }
+    if (!res.hits.length && !res.silent) res.silent = 'no-hits';
     return res;
   } finally {
     db.close();
@@ -477,11 +516,13 @@ function readGitDoc(hit) {
   return chunk.decodeText(buf);
 }
 
-function readDoc(hit) {
+function readDoc(hit, cfg) {
   try {
     if (hit.kind === 'git') return readGitDoc(hit);
-    // A file that became hard-linked since it was indexed may now hold another file's text: not read, as a pass
-    // would not read it (walk.hardLinked).
+    // A file that became hard-linked since it was indexed may now hold another file's text, and a path that now goes
+    // through a link or junction leads out of the source: neither is read, as a pass would not read it
+    // (walk.hardLinked, walk.linkFree).
+    if (cfg && !require('./walk').linkFree(cfg, hit.path)) return null;
     const fd = fs.openSync(hit.path, 'r');
     try {
       if (require('./walk').hardLinked(fs.fstatSync(fd))) return null;
@@ -553,7 +594,7 @@ function secretInRange(text, lines, start, end, patterns) {
 
 // {heading, snippet}: both read live from the file, scanned for secrets, e-mails masked, whitespace runs collapsed.
 function snippet(hit, forms, cfg) {
-  const text = hit ? readDoc(hit) : null;
+  const text = hit ? readDoc(hit, cfg) : null;
   if (text === null) return { heading: '', snippet: '' };
   const lines = chunk.splitLines(text);
   const start = Math.max(1, Math.trunc(Number(hit.start)) || 1);
@@ -582,6 +623,6 @@ function snippet(hit, forms, cfg) {
 }
 
 module.exports = {
-  FTS_LIMIT, MAX_FORMS, MIN_RARE_DF, PAIR_NEAR, PAIR_WORDS, REFRESH_MAX_BYTES, SNIPPET_CHARS,
+  FTS_LIMIT, MAX_FORMS, MIN_RARE_DF, PAIR_NEAR, PAIR_WORDS, REFRESH_MAX_BYTES, REFRESH_BUDGET_MS, SNIPPET_CHARS,
   search, run, snippet, refresh, within1, typoWords, cmpToolDate,
 };

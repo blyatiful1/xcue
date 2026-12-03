@@ -312,6 +312,48 @@ function recordProjects(xcueHome, folders) {
   return true;
 }
 
+// ---- Claude Code folders by their shape (0.1.4) ----
+// A config folder no hooked session ever recorded (a second CLAUDE_CONFIG_DIR, a copy on another drive) is known by
+// what is in it: history.jsonl beside a projects folder, or a projects folder whose project folders hold a transcript
+// (<uuid>.jsonl) beside its session folder (<uuid>). A project folder is known the same way from inside it, when a walk
+// starts below the config folder. The walk tells the checker each folder it lists (learn), before it checks what is
+// in it.
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PEEK_PROJECTS = 16;
+
+// true when the names of one folder's entries show a Claude Code project folder.
+function projectShape(entries) {
+  const dirs = new Set();
+  const transcripts = [];
+  for (const e of entries) {
+    const name = String(e.name);
+    if (e.isDirectory()) dirs.add(name.toLowerCase());
+    else if (name.toLowerCase().endsWith('.jsonl') && UUID.test(name.slice(0, -6))) transcripts.push(name.slice(0, -6));
+  }
+  return transcripts.some((u) => dirs.has(u.toLowerCase()));
+}
+
+function listQuiet(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+// 'config', 'project' or null for a folder and its entries. Only a folder with a projects folder in it costs more
+// than a look at its own entries: up to PEEK_PROJECTS of the project folders in it are listed.
+function claudeShape(dir, entries) {
+  const projectsDir = entries.find((e) => e.isDirectory() && String(e.name).toLowerCase() === 'projects');
+  if (projectsDir) {
+    if (entries.some((e) => !e.isDirectory() && String(e.name).toLowerCase() === 'history.jsonl')) return 'config';
+    const sub = path.join(dir, String(projectsDir.name));
+    const folders = listQuiet(sub).filter((e) => e.isDirectory()).slice(0, PEEK_PROJECTS);
+    if (folders.some((f) => projectShape(listQuiet(path.join(sub, String(f.name)))))) return 'config';
+  }
+  return projectShape(entries) ? 'project' : null;
+}
+
 // The projects folders every deny checker keeps out: this environment's and the recorded ones.
 function projectsFolders(cfg) {
   return uniqueFolders([...envProjects(), ...recordedProjects(cfg && cfg.xcueHome)]);
@@ -404,10 +446,32 @@ function makeDeny(cfg, opts = {}) {
     return out.length ? out : null;
   }
 
-  return { check, alwaysDenied, projectsLevel, nameAny, dirNames, fileNames };
+  // A folder the walk lists: when its entries show a Claude Code config folder, the config and projects rules hold
+  // for it from now on, and its projects folder is returned by learned() so the indexer records it (recordProjects)
+  // for the hooks and later passes; a project folder makes its parent a projects folder for this checker. true when
+  // the folder was new.
+  const learnt = [];
+  function learn(dir, entries) {
+    if (!dir || !Array.isArray(entries) || !entries.length) return false;
+    const shape = claudeShape(dir, entries);
+    if (!shape) return false;
+    const projectsDir = shape === 'config'
+      ? path.join(dir, String(entries.find((e) => e.isDirectory() && String(e.name).toLowerCase() === 'projects').name))
+      : path.dirname(dir);
+    const n = normPath(absPath(projectsDir));
+    if (projects.some((r) => r.n === n)) return false;
+    projects.push(...spellings(projectsDir));
+    if (shape === 'config') {
+      configs.push(...spellings(dir).map((c) => ({ ...c, home: c.n === homeN })));
+      learnt.push(absPath(projectsDir));
+    }
+    return true;
+  }
+
+  return { check, alwaysDenied, projectsLevel, nameAny, dirNames, fileNames, learn, learned: () => learnt.slice() };
 }
 
 module.exports = {
   DEFAULT_DENY, PROJECTS_FILE, normPath, globRegex, globMatch, matchRel, makeDeny, realSpelling, envProjects,
-  claudeProjects, recordedProjects, recordProjects,
+  claudeProjects, recordedProjects, recordProjects, claudeShape,
 };

@@ -158,7 +158,9 @@ test('prompt-1: a stale hit is queued in pending while a --full build runs', (t)
   assert.ok(indexer.building(env.indexDir));
   fs.writeFileSync(f, '# Zan 1\n\nmore lines\n\nThe zanzibar procedure, part 1, changed.\n');
   const res = query.run(env.cfg, 'zanzibar procedure part', { mode: 'hook', k: 5 });
-  assert.equal(res.hits.length, 5);
+  // 0.1.4: a stale hit the hook could not reindex is not shown (owner finding 3 on 0.1.3).
+  assert.equal(res.hits.length, 4);
+  assert.ok(!res.hits.some((h) => h.path === f));
   assert.deepEqual(readLines(indexer.pendingPath(env.indexDir)), [f]);
 });
 
@@ -175,7 +177,8 @@ test('prompt-1: a stale hit is queued in pending when the index is busy, and not
     holder.exec('BEGIN IMMEDIATE');
     try {
       const res = query.run(env.cfg, 'zanzibar procedure part', { mode: 'hook', k: 5 });
-      assert.equal(res.hits.length, 5);
+      assert.equal(res.hits.length, 4);
+      assert.ok(!res.hits.some((h) => h.path === f));
     } finally {
       holder.exec('ROLLBACK');
     }
