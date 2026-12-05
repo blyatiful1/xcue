@@ -3,6 +3,19 @@
 xcue has three hooks: one on each prompt, one at session start and after a compaction, and one after Claude edits a
 file. This page says exactly what each adds to a session and how the index stays fresh.
 
+## At a glance
+
+| When | What |
+|---|---|
+| A prompt with a rare word the index knows | one line: `xcue pointers (unverified until read): <pointer> · <pointer>` |
+| Any other prompt, a slash command, a subagent's prompt | nothing |
+| After a compaction, if docs you read have changed | one line: `xcue changed since you read them: <path> · <path>` |
+| Session start | nothing |
+
+A pointer is a path and a 1-based line range, nothing else: at most 3 per prompt, one per doc, never repeated within
+an epoch. The hooks never block a prompt: on any error they exit 0, print nothing and write a line to the log. The
+exact rules are in [docs/HOOKS.md](HOOKS.md).
+
 ## Per prompt
 
 UserPromptSubmit hook: one line or nothing, as `additionalContext`:

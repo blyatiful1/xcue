@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { rmTree } = require('./portable');
+const { rmTree, limit } = require('./portable');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
@@ -375,7 +375,7 @@ test('index-3: client_secret matches column-aligned values, in linear time', () 
       secrets.scanAll(text);
       best = Math.min(best, Number(process.hrtime.bigint() - t0) / 1e6);
     }
-    assert.ok(best < 50, `${best.toFixed(1)} ms`);
+    assert.ok(best < limit(50), `${best.toFixed(1)} ms`);
   }
 });
 

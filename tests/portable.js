@@ -106,6 +106,12 @@ function rx(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 }
 
+// The linear-time tests time a regex over 1 MB and compare it with a limit measured on a developer machine. A
+// shared CI runner is a few times slower, while a regex that backtracks is slower by orders of magnitude, so a
+// limit four times wider on CI still catches it. XCUE_TIME_FACTOR sets the factor by hand.
+const TIME_FACTOR = Number(process.env.XCUE_TIME_FACTOR) || (process.env.CI ? 4 : 1);
+const limit = (ms) => ms * TIME_FACTOR;
+
 module.exports = {
-  requireOption, rmTree, linkDir, tryLinkFile, linkFile, NO_FILE_LINKS, caseFolds, killedHard, native, rx,
+  TIME_FACTOR, limit, requireOption, rmTree, linkDir, tryLinkFile, linkFile, NO_FILE_LINKS, caseFolds, killedHard, native, rx,
 };

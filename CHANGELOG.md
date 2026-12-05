@@ -10,6 +10,11 @@ Docs, tests and repository. The one change to the code is the Node.js version `d
 
 - The README is a short front page. The reference it held moved, unchanged in substance, to `docs/CONFIG.md`,
   `docs/HOOKS.md`, `docs/COMMANDS.md`, `docs/PRIVACY.md` and `docs/MEASUREMENT.md`.
+- The README follows xend's layout: the xcue wordmark as its header (light and dark variants in `docs/brand/`, with
+  the app-icon tile), install, why it works, the first session, what it does, privacy. The design reasoning moved
+  word for word to `docs/WHY.md`, the naming advice to `docs/NAMING.md`, the "what the session sees" table to the
+  top of `docs/HOOKS.md`, and running from a checkout to `docs/COMMANDS.md`. The README now gives the current
+  count of secret patterns, 46.
 - `.claude-plugin/marketplace.json` lists the repository as a marketplace, so
   `/plugin install xcue --marketplace blyatiful1/xcue` installs it.
 - `CONTRIBUTING.md`, `SECURITY.md`, a bug report template, and a workflow that runs the suite on Linux, macOS and
@@ -18,6 +23,11 @@ Docs, tests and repository. The one change to the code is the Node.js version `d
 - The suite passes where the temp folder is reached through a link or a short name (macOS, where `/var` is a link;
   a Windows `TEMP` in 8.3 form): `tests/portable.js` sets the temp folder to its real spelling when it loads. Ten
   tests failed there before, on fixture paths only.
+- The linear-time tests hold on shared CI runners. Their millisecond limits (50 ms per pattern on 1 MB, and the
+  like) were measured on a developer machine; a GitHub runner took 64 ms and failed. `tests/portable.js` now gives
+  one factor, 4 when `CI` is set (or `XCUE_TIME_FACTOR`), that widens those limits; a regex that backtracks is
+  slower by orders of magnitude and still fails. On CI the doctor-order test also accepts a hook-latency warning,
+  which a Windows runner gave in three tries out of three.
 - The log-append test pins the journal's modified time. It compared the dates of an append with those of a full
   build, and failed when its run crossed a minute, since an undated head is dated by the file's modified time.
 

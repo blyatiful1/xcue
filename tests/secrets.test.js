@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { rmTree } = require('./portable');
+const { rmTree, limit } = require('./portable');
 
 const secrets = require('../scripts/lib/secrets');
 const { maskEmails } = require('../scripts/lib/mask');
@@ -305,7 +305,7 @@ test('every pattern runs within 50 ms on 1 MB adversarial inputs', () => {
     assert.ok(text.length >= MB - 16, label);
     for (const p of secrets.PATTERNS) {
       const ms = patternMs(text, p);
-      assert.ok(ms < 50, `${p[0]} on "${label}": ${ms.toFixed(1)} ms`);
+      assert.ok(ms < limit(50), `${p[0]} on "${label}": ${ms.toFixed(1)} ms`);
     }
   }
 });
@@ -326,6 +326,6 @@ test('maskEmails runs within 50 ms on 1 MB adversarial inputs', () => {
   };
   for (const [label, text] of Object.entries(inputs)) {
     const ms = bestMs(() => maskEmails(text));
-    assert.ok(ms < 50, `maskEmails on "${label}": ${ms.toFixed(1)} ms`);
+    assert.ok(ms < limit(50), `maskEmails on "${label}": ${ms.toFixed(1)} ms`);
   }
 });

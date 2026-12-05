@@ -21,7 +21,7 @@ const seen = require('../scripts/lib/seen');
 const transcript = require('../scripts/lib/transcript');
 const walk = require('../scripts/lib/walk');
 const { makeDeny } = require('../scripts/lib/deny');
-const { linkDir, rmTree, requireOption } = require('./portable');
+const { linkDir, rmTree, requireOption, TIME_FACTOR } = require('./portable');
 
 const SCRIPTS = path.join(__dirname, '..', 'scripts');
 const CLI = path.join(SCRIPTS, 'xcue.js');
@@ -214,7 +214,8 @@ test('seam doctor: the new lines come in a fixed order, the summary last', (t) =
   // Doctor times three runs of the prompt hook and warns when their median is 100 ms or more. Beside the other test
   // files of the suite a run can take a little longer (106 ms was seen), which says nothing about the hook. So doctor
   // gets three tries, and the first without the latency warning is the one checked: a hook that is slow for real
-  // warns in all three and still fails here.
+  // warns in all three and still fails here. On a CI runner (TIME_FACTOR above 1) the median can stay above 100 ms
+  // in all three; there the warning is allowed, since this test is about the order of the lines.
   let r;
   for (let i = 0; i < 3; i++) {
     r = run(['doctor']);
@@ -222,6 +223,7 @@ test('seam doctor: the new lines come in a fixed order, the summary last', (t) =
     if (!/^warn {2}hook latency, /m.test(r.stdout)) break;
   }
   const lines = r.stdout.split('\n').filter((l) => l !== '');
+  const slow = TIME_FACTOR > 1 && /^warn {2}hook latency, /m.test(r.stdout);
   const at = (re) => {
     const i = lines.findIndex((l) => re.test(l));
     assert.ok(i >= 0, `${re} not in:\n${r.stdout}`);
@@ -236,10 +238,10 @@ test('seam doctor: the new lines come in a fixed order, the summary last', (t) =
     at(/^ok {4}index lock: free, no pass running$/),
     at(/^ok {4}FTS errors /),
     at(/^ok {4}secret patterns: \d+ built in, 0 extra$/),
-    at(/^ok {4}hook latency, /),
+    at(slow ? /^warn {2}hook latency, / : /^ok {4}hook latency, /),
     at(/^-- {4}skill cut: /),
     at(/^info {2}Claude Code version check skipped \(XCUE_DOCTOR_CLAUDE=off\)$/),
-    at(/^0 problems, 1 warnings$/),
+    at(slow ? /^0 problems, 2 warnings$/ : /^0 problems, 1 warnings$/),
   ];
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   assert.equal(order[order.length - 1], lines.length - 1);
