@@ -19,7 +19,11 @@ Conventions for all code:
   `process.env.XCUE_HOME` to a fresh `fs.mkdtempSync(path.join(os.tmpdir(), 'xcue-'))` folder, writes a config there,
   and never touches the real home. Tests that depend on local time set `process.env.TZ = 'UTC'` first. Tests that
   spawn a hook or the CLI point `HOME`/`USERPROFILE` into the temp folder too. `tests/smoke.test.js` is §10 gate 2.
-  Windows: `tests/portable.js` (not a test file) holds the helpers that keep the suite runnable there. `requireOption`
+  `tests/portable.js` (not a test file) holds the helpers that keep the suite runnable on every platform. Loading it
+  sets the temp folder's environment variable (TMPDIR, or TEMP and TMP on Windows) to the folder's real spelling, for
+  the process and its children: on macOS `/var` is a link to `/private/var`, and on Windows TEMP may be an 8.3 short
+  name, and a fixture path of a third spelling fails the tests that print pointers relative to the cwd or compare the
+  configured with the real spelling. So every test file that makes a temp folder requires it. For Windows: `requireOption`
   gives NODE_OPTIONS `--require` with forward slashes, quoted only for a space or quote, because Node unescapes
   backslashes inside a quoted NODE_OPTIONS value. `rmTree` is a recursive removal with `maxRetries` 10 and
   `retryDelay` 100. `linkDir` makes a junction. `tryLinkFile` and `linkFile` make file symlinks; EPERM on win32 skips

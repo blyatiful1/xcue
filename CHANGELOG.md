@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Docs and repository only; no change to the code.
+Docs, tests and repository; no change to what xcue does.
 
 - The README is a short front page. The reference it held moved, unchanged in substance, to `docs/CONFIG.md`,
   `docs/HOOKS.md`, `docs/COMMANDS.md`, `docs/PRIVACY.md` and `docs/MEASUREMENT.md`.
@@ -11,6 +11,9 @@ Docs and repository only; no change to the code.
 - `CONTRIBUTING.md`, `SECURITY.md`, a bug report template, and a workflow that runs the suite on Linux, macOS and
   Windows.
 - `.gitattributes` keeps line endings LF on every checkout.
+- The suite passes where the temp folder is reached through a link or a short name (macOS, where `/var` is a link;
+  a Windows `TEMP` in 8.3 form): `tests/portable.js` sets the temp folder to its real spelling when it loads. Ten
+  tests failed there before, on fixture paths only.
 
 ## 0.1.3 (2026-12-03)
 
