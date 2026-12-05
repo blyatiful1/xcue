@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security report
+    url: https://github.com/blyatiful1/xcue/security/advisories/new
+    about: A way around the deny rules or the secret scan. Please report it privately.

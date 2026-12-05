@@ -182,6 +182,7 @@ Examples: `SPEC-SEARCH-ENGINE-2026-12-02.md`, `CHECK-SPEC-SEARCH-ENGINE-2026-12-
 
 ```
 .claude-plugin/plugin.json
+.claude-plugin/marketplace.json  lists this repository as a marketplace with the one plugin
 hooks/hooks.json
 scripts/xcue.js                 CLI: init, index, find, doctor, eval, verify, stats, miss
 scripts/hook-prompt.js          UserPromptSubmit
@@ -191,7 +192,9 @@ scripts/lib/                    config deny secrets mask terms query-tokens chun
                                 store indexer query pointer seen transcript log eval
 skills/find/SKILL.md  skills/index/SKILL.md  skills/doctor/SKILL.md
 tests/*.test.js                 node --test
-docs/DESIGN.md (this file)  README.md  CHANGELOG.md  LICENSE (MIT)
+docs/DESIGN.md (this file)  docs/INTERNALS.md (module contracts)
+docs/CONFIG.md  docs/HOOKS.md  docs/COMMANDS.md  docs/PRIVACY.md  docs/MEASUREMENT.md   the user reference
+README.md  CHANGELOG.md  CONTRIBUTING.md  SECURITY.md  LICENSE (MIT)
 ```
 
 - `hooks/hooks.json`:

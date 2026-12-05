@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Docs and repository only; no change to the code.
+
+- The README is a short front page. The reference it held moved, unchanged in substance, to `docs/CONFIG.md`,
+  `docs/HOOKS.md`, `docs/COMMANDS.md`, `docs/PRIVACY.md` and `docs/MEASUREMENT.md`.
+- `.claude-plugin/marketplace.json` lists the repository as a marketplace, so
+  `/plugin install xcue --marketplace blyatiful1/xcue` installs it.
+- `CONTRIBUTING.md`, `SECURITY.md`, a bug report template, and a workflow that runs the suite on Linux, macOS and
+  Windows.
+- `.gitattributes` keeps line endings LF on every checkout.
+
 ## 0.1.3 (2026-12-03)
 
 Fixes after the owner's test of 0.1.2 (FINDINGS-FOR-XCUE-0.1.2, 3 Dec 2026).

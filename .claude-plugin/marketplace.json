@@ -1,0 +1,15 @@
+{
+  "name": "xcue",
+  "owner": {
+    "name": "xcue contributors"
+  },
+  "description": "xcue: pointers into your local Markdown docs for Claude Code, from a local full-text index.",
+  "plugins": [
+    {
+      "name": "xcue",
+      "source": "./",
+      "description": "On each prompt, up to three path:lines pointers into your local Markdown docs from a local SQLite full-text index, and after a compaction the docs you read that changed since. No doc text is injected, nothing leaves the machine.",
+      "category": "productivity"
+    }
+  ]
+}

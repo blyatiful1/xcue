@@ -4,6 +4,9 @@
   "description": "Claude Code plugin: pointers into your local Markdown docs, from a local full-text index.",
   "license": "MIT",
   "private": true,
+  "homepage": "https://github.com/blyatiful1/xcue#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/blyatiful1/xcue.git" },
+  "bugs": { "url": "https://github.com/blyatiful1/xcue/issues" },
   "engines": { "node": ">=22.13" },
   "bin": { "xcue": "scripts/xcue.js" },
   "scripts": {
