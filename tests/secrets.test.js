@@ -71,6 +71,15 @@ const KEYS = {
   'groq-key': 'gs' + 'k_' + r('aB3d', 13),
   'ntfy-token': 't' + 'k_' + r('a1b2c', 5) + 'd3e4',
   'url-password': 'postgres://app' + ':' + 'hunter2Zx9' + '@db.example.com/main',
+  // 0.1.4
+  'credential-assignment': 'BETTER_AUTH' + '_SECRET=' + 'Zx9kQ2vR7tL0wZ4m',
+  'google-oauth-token': 'ya' + '29.' + r('a0Bx9_', 5),
+  'google-refresh-token': '1/' + '/0' + r('gAb9_', 6),
+  'resend-key': 're' + '_' + r('Ab12Cd', 4),
+  'bearer-token': 'Bea' + 'rer ' + r('aB3x9', 5),
+  'basic-auth': 'Bas' + 'ic ' + Buffer.from('deploy:' + 'Zx9kq2Lw').toString('base64'),
+  'telegram-bot-url': 'https://api.telegram.org/bot' + '1234' + '56789' + ':A' + 'A' + r('aB3_-', 6) + 'aB3',
+  'openssh-key-body': 'b3BlbnNz' + 'aC1rZXktdjEA' + r('AAAAB', 4),
 };
 
 // More shapes per pattern: OpenAI project, service-account and admin keys, Stripe test and restricted keys, the other
@@ -272,13 +281,31 @@ function bestMs(fn, runs = 3) {
   return best;
 }
 
+
+// The time one pattern takes on every text a scan reads (the text and its decoded copies, made beforehand): the
+// pattern's own cost, without the decoding, which 'the second scan' timing covers.
+function patternMs(text, p, runs = 3) {
+  const texts = secrets.variants(text);
+  const [, re, check] = p;
+  return bestMs(() => {
+    for (const v of texts) {
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(v)) !== null) {
+        if (check) check(m, v);
+        if (m[0].length === 0) re.lastIndex++;
+      }
+    }
+  }, runs);
+}
+
 test('every pattern runs within 50 ms on 1 MB adversarial inputs', () => {
   const inputs = adversarial();
   for (const [label, text] of Object.entries(inputs)) {
     assert.ok(text.length >= MB - 16, label);
-    for (const [name, re] of secrets.PATTERNS) {
-      const ms = bestMs(() => secrets.scanAll(text, [[name, re]]));
-      assert.ok(ms < 50, `${name} on "${label}": ${ms.toFixed(1)} ms`);
+    for (const p of secrets.PATTERNS) {
+      const ms = patternMs(text, p);
+      assert.ok(ms < 50, `${p[0]} on "${label}": ${ms.toFixed(1)} ms`);
     }
   }
 });

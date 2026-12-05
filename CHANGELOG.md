@@ -21,6 +21,70 @@ Docs, tests and repository. The one change to the code is the Node.js version `d
 - The log-append test pins the journal's modified time. It compared the dates of an append with those of a full
   build, and failed when its run crossed a minute, since an undated head is dated by the file's modified time.
 
+## 0.1.4 (2026-12-03)
+
+Fixes after the owner's test of 0.1.3 (FINDINGS-FOR-XCUE-0.1.3, 3 Dec 2026).
+
+1. Credentials without a known prefix are caught. A new rule, `credential-assignment`, takes a value assigned to a
+   credential-like name in any format (env files, YAML, TOML, JSON, INI, code: `=`, `:`, `=>`, `:=`): the name ends in
+   secret, password, passwd, passphrase, token, API key, access key, private key, auth key or pass (`DB_PASS`, not
+   `bypass`), with at most two short suffixes (`SECRET_KEY_BASE`, `password2`), and the value is at least 12
+   characters (8 for a password) and looks random. That covers `BETTER_AUTH_SECRET=`, `DISCORD_CLIENT_SECRET=`,
+   `"clientSecret": "..."`, `CLOUDFLARE_API_TOKEN=`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD=`, `RESEND_API_KEY=`, an
+   `rclone config show` dump (token JSON, `password`, `password2`), `aws_secret_access_key = `, npm's `_authToken=`
+   and a Better Auth `session_token` cookie. A reference (`process.env.X`, `${VAR}`, `<...>`, a function call), a name
+   (`generateRandomToken`, `github_token_v2`), a number, a date, a version, a path or a placeholder is not a hit, and
+   a name that goes on (`token_type`, `tokenizer`, `passwordHash`) is not one either. New patterns also catch Google
+   OAuth access tokens (`ya29.`) and refresh tokens (`1//0`), Resend keys (`re_`, with upper- and lower-case letters
+   and digits), `Bearer` tokens that look random, and `Basic` values that decode to `user:password`. On 1 MB of npm's
+   bundled Markdown the new rules hit one line (a base64 example password); on 5.3 MB of its JavaScript, none.
+2. `index --forget` and doctor's count of a missing source take only the source's own docs: those stored under its
+   name, or a name its `sourceByName` map gives, that its walk would take (recursion, `includeDirs`, `include`). A
+   non-recursive source above other sources (`records` at `D:\data`) no longer takes theirs, an outer source
+   no longer takes a nested source's docs, and a drive that drops out makes doctor count each source by its own.
+3. The prompt hook's freshness work has a budget: no file is reindexed after 1.5 s, and the rest go to the pending
+   list. A hit whose file changed and was not reindexed (the budget ran out, the index was busy, a `--full` build was
+   running) is not shown; before, it was shown as indexed. The hits the last round moves into the shown ones are
+   checked by a stat, and queued and dropped when stale, so no shown hit goes out unchecked.
+4. Split and encoded keys are caught: a text that may hold one is scanned again decoded, with HTML entities, `%XX` of
+   ASCII characters (also twice encoded), `\u`, `\x`, `\/` and quoted-printable escapes decoded, invisible
+   characters dropped, fullwidth and mathematical letters made ASCII, and line ends inside a token joined (a key
+   wrapped over lines, also indented or quoted). Runs of base64 that decode to printable text are scanned decoded. A
+   PEM body above an END line without its BEGIN line, and a bare OpenSSH key body (`openssh-key-body`), are key
+   blocks. In a URL, a password with a capital or digits (`Password1`, `Supersecret2024`, `MyPassword123`) is no
+   longer a placeholder; lower-case placeholder words (`password`, `mysecretpassword`) still are. A Telegram bot token
+   in its API URL (`/bot<id>:<token>/`) is caught (`telegram-bot-url`). 46 built-in patterns; the pattern signature
+   changes, so the first pass after the upgrade rebuilds the index.
+5. Every Default_Ignorable_Code_Point is unsafe in a name and escaped in a pointer, which adds the seven invisible
+   marks no category held: U+034F, U+17B4, U+17B5, U+180B to U+180D and U+180F.
+6. A hit whose file became hard-linked, or whose path from its source root now goes through a link or junction (a
+   folder swapped for one keeps the file's size and mtime), is stale at any size: the query-time refresh removes its
+   doc, so `find` no longer prints a file from outside every source and the hook drops the pointer. `find` also
+   withholds the snippet of such a path when the index cannot be refreshed.
+7. A Claude Code config folder no hooked session recorded is known by its shape when a walk meets it:
+   `history.jsonl` beside a `projects` folder, or a `projects` folder whose project folders hold a transcript
+   (`<uuid>.jsonl`) beside its session folder. The config folder rules then hold for it (its plans, todos and session
+   data stay out; `CLAUDE.md`, skills and memory folders are indexed), and the pass records its projects folder in
+   `claude-projects.json` for the hooks and later passes. A walk that starts inside a projects folder knows a project
+   folder the same way and reads only its memory folder.
+
+Nits:
+- `hf_` and `xai-` right after `_` or `-` need a digit in the token, so `load_hf_<CamelCase>` and
+  `provider-xai-<CamelCase>` names stay findable.
+- With `XCUE_HOME` inside Claude Code's config folder, a refused `indexDir` falls back to `~/.xcue/index` (when that is
+  outside), and the config error says where the index went.
+- `xcue miss` refuses an argument that holds what the secret scan takes for a key, and writes nothing.
+- `index --list` prints `[path withheld: its name holds a secret (<pattern>)]` for a path whose name holds a key.
+- `--forget` of an outer source no longer takes a nested source's docs (item 2).
+
+Not changed, by decision:
+- A name that reads as an instruction, or that looks like another name (homoglyphs), still shows in a pointer, escaped
+  and in backticks when it holds more than path characters, as decided for 0.1.3.
+
+Tests: the timing tests time each pattern on the text and on its decoded copies, made beforehand; the decoding has a
+timing test of its own. Three tests of 0.1.2 that expected a stale hit to be shown while the index was busy or being
+rebuilt now expect it dropped (item 3), and the hard-link nit test of 0.1.3 expects the hit gone from `find`.
+
 ## 0.1.3 (2026-12-03)
 
 Fixes after the owner's test of 0.1.2 (FINDINGS-FOR-XCUE-0.1.2, 3 Dec 2026).

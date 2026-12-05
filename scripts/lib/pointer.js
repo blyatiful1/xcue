@@ -19,8 +19,10 @@ function int(n) {
 // private-use, surrogate and unassigned code points, the Hangul fillers (letters that show nothing) and the variation
 // selectors (marks that show nothing). By Unicode property, so no invisible range is missed by a list. Walks deny such
 // names (deny.js, rule unsafeName); display escapes them in docs an older index still holds. ZWJ and ZWNJ are Cf too,
-// so a name with an emoji sequence or Persian text is denied as well; doctor counts it.
-const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cs}\p{Cn}\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
+// so a name with an emoji sequence or Persian text is denied as well; doctor counts it. 0.1.4: every
+// Default_Ignorable_Code_Point too, which adds the invisible marks no category above holds (U+034F, U+17B4, U+17B5,
+// U+180B to U+180D, U+180F).
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cs}\p{Cn}\p{Default_Ignorable_Code_Point}\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
 const UNSAFE_G = new RegExp(UNSAFE.source, 'gu');
 // A path made of these alone shows bare; any other character (a space, a quote, a backtick, $, ;, the separator ·)
 // puts it in backticks, so the reader sees where it ends and a file name cannot pass for more pointers or for text.

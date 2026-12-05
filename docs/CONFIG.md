@@ -28,7 +28,7 @@ takes its default (a source or list entry with a bad path is dropped).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `indexDir` | `~/.xcue/index` | folder of `xcue.db`, the lock, the pending file and the per-session state. Not Claude Code's config folder (`~/.claude`, or `$CLAUDE_CONFIG_DIR`) or a folder in it: that is a config error and the default is used |
+| `indexDir` | `~/.xcue/index` | folder of `xcue.db`, the lock, the pending file and the per-session state. Not Claude Code's config folder (`~/.claude`, or `$CLAUDE_CONFIG_DIR`) or a folder in it: that is a config error, and `<XCUE_HOME>/index` is used (`~/.xcue/index` when `XCUE_HOME` is inside that folder too; the error names the folder used) |
 | `scopes` | `[]` | the hook runs only when the session's cwd is under one of these folders |
 | `sources` | `[]` | what is indexed ([Sources](#sources)) |
 | `include` | `["*.md"]` | file globs for dir and git sources without their own `include` |
@@ -83,7 +83,9 @@ under a root that is missing (an unmounted drive), of a file source whose folder
 listing failed. The prompt hook, `find`, the post-edit hook and the pending drain keep those docs too: a hit under a
 missing root is not taken for a deleted file. When a folder is gone for good, `xcue doctor` names the source and how
 many docs the index keeps of it; `xcue index --forget <source>` removes them (their text is merged out of `xcue.db`),
-and then remove the source from the config.
+and then remove the source from the config. Both count only the source's own docs: those stored under its name (or a
+name its `sourceByName` map gives) that its walk would take, so a non-recursive source above other sources, or an
+outer source around a nested one, never takes theirs.
 
 ## Memory notes
 

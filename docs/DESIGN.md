@@ -551,7 +551,10 @@ were not found until the next night.
    - The pass drains `pending` first.
 3. **At query time:** stat the files of the top hits. A file changed since indexing is reindexed inline, and the
    query runs once more. The hook reindexes only files under 1 MB (latency); `find` reindexes any size and checks
-   the hits it then shows, for up to 3 rounds. A file that is gone is removed from the index and its hit dropped.
+   the hits it then shows, for up to 3 rounds. A file that is gone is removed from the index and its hit dropped, and
+   so is one that became a hard link or whose path now goes through a link or junction. The hook reindexes for at
+   most 1.5 s; a hit whose file changed and was not reindexed (time up, index busy, a rebuild running) is queued in
+   `pending` and not shown, and a hit the last round moved into the shown ones is stat-checked first (0.1.4).
 4. **Optional nightly run:** a cron or Task Scheduler job running `xcue index --changed`, documented in the README
    and never installed by the plugin.
 

@@ -317,7 +317,8 @@ test('seams-2: a query refresh does not wait long on a held write lock, and queu
     holder.close();
   }
   assert.ok(ms < 400, `${ms} ms`);
-  assert.equal(res.hits.length, 1);
+  // 0.1.4: the stale hit is queued and not shown (owner finding 3 on 0.1.3).
+  assert.equal(res.hits.length, 0);
   const pending = fs.readFileSync(indexer.pendingPath(e.cfg.indexDir), 'utf8');
   assert.deepEqual(pending.split('\n').filter(Boolean), [f]);
   assert.equal(e.logText(), '');

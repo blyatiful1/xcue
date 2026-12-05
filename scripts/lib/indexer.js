@@ -17,7 +17,7 @@ const log = require('./log');
 const { makeMasker } = require('./mask');
 const { splitLines, decodeText } = require('./chunk');
 const { terms } = require('./terms');
-const { makeDeny } = require('./deny');
+const { makeDeny, recordProjects } = require('./deny');
 
 const LOCK_FILE = 'index.lock';
 const LAST_FILE = 'index.last';
@@ -830,6 +830,15 @@ function collect(cfg, deny, onError) {
   const stats = { denied: {}, bounds: [], files: {} };
   const unbounded = depthLifted(cfg);
   const entries = walk.walkSources(cfg, deny, stats);
+  // Config folders the walk knew by their shape are recorded, so the hooks and find keep them out too.
+  const learned = typeof deny.learned === 'function' ? deny.learned() : [];
+  if (learned.length && cfg.xcueHome) {
+    try {
+      recordProjects(cfg.xcueHome, learned);
+    } catch (e) {
+      onError('recording Claude Code folders', e);
+    }
+  }
   const bounded = new Set(stats.bounds.map((b) => b.source));
   const partial = [];
   for (const src of cfg.sources || []) {
@@ -1386,9 +1395,10 @@ function runPass(cfg, opts = {}) {
 // xcue index --forget <name>: every doc of one source leaves the index, its chunks merged out of the FTS file and df
 // refreshed. For a source whose folder is gone for good: a pass keeps the docs of a missing root (walk.missingRoot) and
 // --full refuses to drop them. The docs are those stored under that source name (a configured source, or one no longer
-// in the config) and, for a configured source, those under its root, file or repo and ref (a sourceByName map may have
-// stored them under another name). Copies are removed first, so a removed original is not re-read for a copy of the
-// same source. Returns {removed, configured, purged, ms}, or {skipped: 'locked' | 'no-index'}.
+// in the config) and, for a configured source, the docs its walk would take that are stored under a name its
+// sourceByName map gives (walk.sourceHolds: not the docs of another source below its root). Copies are removed first,
+// so a removed original is not re-read for a copy of the same source. Returns {removed, configured, purged, ms}, or
+// {skipped: 'locked' | 'no-index'}.
 function forgetSource(cfg, name, opts = {}) {
   const t0 = Date.now();
   const indexDir = cfg.indexDir;
@@ -1400,7 +1410,7 @@ function forgetSource(cfg, name, opts = {}) {
     try {
       const ctx = makeCtx(db, cfg, { say: opts.say });
       const src = (cfg.sources || []).find((s) => s.name === name) || null;
-      const rows = db.prepare('SELECT id, source, kind, path, repo, ref, dup_of FROM doc').all();
+      const rows = db.prepare('SELECT id, source, kind, path, repo, ref, relpath, dup_of FROM doc').all();
       const ids = rows.filter((r) => r.source === name || walk.sourceHolds(src, r))
         .sort((a, b) => (a.dup_of === null) - (b.dup_of === null) || a.id - b.id)
         .map((r) => r.id);

@@ -361,6 +361,10 @@ test('finding 6: a password in a URL', () => {
     'mysql://root:' + 'password-is-n0t-this1' + '@127.0.0.1/app',
     'DATABASE_URL="postgres://app:' + pw + '@db/main"',
     'postgres://postgres:' + 'postgresX9k2' + '@db/main',
+    // 0.1.4: a word with a capital or digits after it is a weak password, not a placeholder.
+    'postgres://app:' + 'MyPassword123' + '@host/db',
+    'postgres://app:' + 'Password1' + '@host/db',
+    'postgres://app:' + 'Supersecret2024' + '@host/db',
   ];
   for (const u of real) hits('see ' + u + ' here', 'url-password', u.slice(0, 24));
   const placeholders = [
@@ -389,8 +393,6 @@ test('finding 6: a password in a URL', () => {
     'postgres://app:your-password@host/db',
     'postgres://app:your_password_here@host/db',
     'postgres://app:mysecretpassword@host/db',
-    'postgres://app:MyPassword123@host/db',
-    'postgres://app:Password1@host/db',
     'postgres://postgres:postgres@localhost:5432/postgres',
     'amqp://guest:guest@localhost:5672/',
     'mongodb://admin:admin@localhost',
@@ -525,6 +527,23 @@ function adversarial() {
   return inputs;
 }
 
+// The time one pattern takes on every text a scan reads (the text and its decoded copies, made beforehand): the
+// pattern's own cost, without the decoding, which 'the second scan' timing covers.
+function patternMs(text, p, runs = 3) {
+  const texts = secrets.variants(text);
+  const [, re, check] = p;
+  return bestMs(() => {
+    for (const v of texts) {
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(v)) !== null) {
+        if (check) check(m, v);
+        if (m[0].length === 0) re.lastIndex++;
+      }
+    }
+  }, runs);
+}
+
 const NEW = ['ssh2-key', 'private-key-b64', 'minisign-key-line', 'age-key', 'supabase-pat', 'openrouter-key', 'groq-key',
   'ntfy-token', 'url-password'];
 // Patterns of 0.1.2 whose regex changed in 0.1.3 beyond the boundary.
@@ -535,9 +554,9 @@ test('every new or changed pattern runs within 50 ms on 1 MB adversarial inputs'
   assert.equal(patterns.length, NEW.length + CHANGED.length);
   for (const [label, text] of Object.entries(adversarial())) {
     assert.ok(text.length >= MB - 16, label);
-    for (const [n, re] of patterns) {
-      const ms = bestMs(() => secrets.scanAll(text, [[n, re]]));
-      assert.ok(ms < 50, `${n} on ${label}: ${ms.toFixed(1)} ms`);
+    for (const p of patterns) {
+      const ms = patternMs(text, p);
+      assert.ok(ms < 50, `${p[0]} on ${label}: ${ms.toFixed(1)} ms`);
     }
   }
 });
@@ -582,7 +601,8 @@ test('the second scan and keySpans stay linear', () => {
 
 test('names, count and signature: nine new patterns, none renamed', () => {
   const names = secrets.PATTERNS.map(([n]) => n);
-  assert.equal(names.length, 38);
+  // 38 in 0.1.3; 0.1.4 adds eight after them (regress-014-secrets).
+  assert.equal(names.length, 46);
   assert.equal(new Set(names).size, names.length);
   for (const n of NEW) assert.ok(names.includes(n), n);
   assert.deepEqual(names.slice(0, 29), ['private-key', 'github-pat', 'github-fine-pat', 'anthropic-key', 'openai-key',

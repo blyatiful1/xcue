@@ -142,6 +142,8 @@ function walkDir(src, limits, deny, stats, out, seen) {
       continue;
     }
     dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    // A Claude Code config or project folder no session recorded is known by its entries, before any is checked.
+    if (typeof deny.learn === 'function') deny.learn(dir.abs, dirents);
     const subdirs = [];
     for (const d of dirents) {
       const abs = path.join(dir.abs, d.name);
@@ -317,18 +319,64 @@ function missingRoot(cfg, p) {
   return false;
 }
 
-// True when a stored doc row came from src: a file under a dir source's root, a file source's file, or a blob of a git
-// source's repo and ref. Used by index --forget, which must also find the docs a sourceByName map renamed.
+// The names a source stores its docs under: its own and those its sourceByName map gives.
+function sourceNames(src) {
+  const names = new Set([src.name]);
+  const map = src.sourceByName;
+  if (map && typeof map === 'object') for (const n of Object.values(map)) if (typeof n === 'string' && n) names.add(n);
+  return names;
+}
+
+// True when a stored doc row came from src: stored under one of its names, and a file its walk takes (under a dir
+// source's root and within its recursion, includeDirs and include or headers globs; the depth bound is not applied, as
+// a pass keeps docs beyond it), a file source's file, or a blob of a git source's repo and ref that its globs take.
+// Used by index --forget and doctor, which must also find the docs a sourceByName map renamed, and must not take the
+// docs of another source below the same root (a non-recursive source above others, an outer source around a nested
+// one).
 function sourceHolds(src, row) {
-  if (!src || !row) return false;
+  if (!src || !row || !sourceNames(src).has(row.source)) return false;
   if (src.kind === 'git') {
-    return row.kind === 'git' && !!src.repo && samePath(path.resolve(row.repo), path.resolve(src.repo))
-      && row.ref === (src.ref || 'HEAD');
+    if (row.kind !== 'git' || !src.repo || !row.repo || !samePath(path.resolve(row.repo), path.resolve(src.repo))) {
+      return false;
+    }
+    if (row.ref !== (src.ref || 'HEAD')) return false;
+    const rel = typeof row.relpath === 'string' ? row.relpath : null;
+    return rel === null || !Array.isArray(src.include) || headerFlag(src, rel) !== null;
   }
   if (row.kind === 'git' || typeof row.path !== 'string') return false;
-  if (src.kind === 'dir') return !!src.root && isUnder(row.path, src.root);
   if (src.kind === 'file') return !!src.path && samePath(path.resolve(row.path), path.resolve(src.path));
-  return false;
+  if (src.kind !== 'dir' || !src.root || !isUnder(row.path, src.root) || samePath(path.resolve(row.path), path.resolve(src.root))) {
+    return false;
+  }
+  const parts = path.relative(src.root, row.path).split(/[\\/]+/);
+  if (parts.length > 1 && !enterable(src, parts[0], 0)) return false;
+  return !Array.isArray(src.include) || headerFlag(src, parts.join('/')) !== null;
+}
+
+// False when a folder between a dir source's root and p (or the root itself) is now a link or junction, or not a
+// folder: the path leads elsewhere than when it was indexed, and a pass would not walk it. A swap keeps size and mtime,
+// so a stat of the file alone does not see it. True when no dir source holds p (a file source's file has only itself
+// to check) or the root is missing (walk.missingRoot keeps those docs).
+function linkFree(cfg, p) {
+  if (!p || typeof p !== 'string') return true;
+  let held = false;
+  for (const src of (cfg && cfg.sources) || []) {
+    if (src.kind !== 'dir' || !src.root || !isUnder(p, src.root) || samePath(path.resolve(p), path.resolve(src.root))) continue;
+    held = true;
+    let st = lstatQuiet(src.root);
+    if (!st) return true;
+    if (st.isSymbolicLink() || !st.isDirectory()) continue;
+    const parts = path.relative(src.root, p).split(/[\\/]+/);
+    let dir = src.root;
+    let ok = true;
+    for (let i = 0; i < parts.length - 1 && ok; i++) {
+      dir = path.join(dir, parts[i]);
+      st = lstatQuiet(dir);
+      ok = !!st && !st.isSymbolicLink() && st.isDirectory();
+    }
+    if (ok) return true;
+  }
+  return !held;
 }
 
 // One line for a stats.bounds entry, as the log, index and doctor show it.
@@ -339,5 +387,5 @@ function boundText(b) {
 
 module.exports = {
   walkSources, resolveFile, effectiveSource, headerFlag, boundText, checkerFor, fileDenied, missingRoot, hardLinked,
-  sourceHolds,
+  sourceHolds, sourceNames, linkFree,
 };

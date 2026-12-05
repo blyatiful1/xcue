@@ -56,23 +56,107 @@ const PEM_B64 = `(?:${b64Cores('-----BEGIN ').join('|')})[A-Za-z0-9+/]{0,64}`
 const MINISIGN_B64 = 'dW50cnVzdGVkIGNvbW1lbnQ6I(?:HJzaWdu|G1pbmlzaWdu)I(?:GVuY3J5cHRlZCBzZWNyZXQga2V5|HNlY3JldCBrZXk)';
 const MINISIGN_LINE = '(?:RWRTY0Iy|RWQAAEIy)[A-Za-z0-9+/]{40,}';
 
-// A password in a URL (scheme://user:password@host). Not one: a placeholder made of words such as user, password,
-// secret, token, changeme, example, admin (with -, _ or . between them and digits after), a run of x, * or ., a number,
-// an upper-case name (PASSWORD, DB_PASS), $VAR, %VAR%, %s, [..], the user name again (postgres:postgres), and anything
-// holding < > { } (templates; a URL holds them encoded). An image digest (name:tag@sha256:) is none either. Every
-// repeat is bounded and the pattern starts with the literal "://".
-const ci = (w) => w.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`);
+// A password in a URL (scheme://user:password@host). Not one: a placeholder made of lower-case words such as user,
+// password, secret, token, changeme, example, admin (with -, _ or . between them), a run of x, * or ., a number, an
+// upper-case name (PASSWORD, DB_PASS, YOUR-PASSWORD), $VAR, %VAR%, %s, [..], the user name again (postgres:postgres),
+// and anything holding < > { } (templates; a URL holds them encoded). An image digest (name:tag@sha256:) is none
+// either. 0.1.4: a word with a capital or digits after it is a password, not a placeholder (Password1,
+// Supersecret2024, MyPassword123): weak passwords are written that way. Every repeat is bounded and the pattern starts
+// with the literal "://".
 const PLACEHOLDER_WORDS = ['password', 'passwd', 'passphrase', 'pass', 'pwd', 'pw', 'secret', 'token', 'apikey', 'api',
   'key', 'changeme', 'changeit', 'change', 'me', 'your', 'my', 'the', 'some', 'super', 'db', 'database', 'username',
   'user', 'example', 'testing', 'test', 'dummy', 'fake', 'sample', 'redacted', 'hidden', 'masked', 'here', 'admin',
   'root', 'guest', 'postgres', 'mysql', 'foo', 'bar', 'baz'];
-const PLACEHOLDER = [
-  `(?:(?:${PLACEHOLDER_WORDS.map(ci).join('|')})[-_.]?){1,5}[0-9]{0,4}`,
-  '[xX]{1,40}', '\\*{1,40}', '\\.{1,40}', '[0-9.]{1,12}', '[A-Z][A-Z_]{2,40}', '\\$[A-Za-z_][A-Za-z0-9_]{0,40}',
-  '%[A-Za-z_]{1,40}%?', '\\[[^\\]\\s@]{0,40}\\]', '\\1',
-].join('|');
+const PLACEHOLDER_ALTS = [
+  `(?:(?:${PLACEHOLDER_WORDS.join('|')})[-_.]?){1,5}`,
+  '[xX]{1,40}', '\\*{1,40}', '\\.{1,40}', '[0-9.]{1,12}', '[A-Z][A-Z_-]{2,40}', '\\$[A-Za-z_][A-Za-z0-9_]{0,40}',
+  '%[A-Za-z_]{1,40}%?', '\\[[^\\]\\s@]{0,40}\\]',
+];
+const PLACEHOLDER = [...PLACEHOLDER_ALTS, '\\1'].join('|');
+// The same placeholders as a whole value, for the rules that judge a value in code (credential-assignment, Basic).
+const PLACEHOLDER_VALUE = new RegExp(`^(?:${PLACEHOLDER_ALTS.join('|')})$`);
 const URL_PASSWORD = `:\\/\\/([^\\s:@/?#<>{}"'\`]{0,64}):(?!(?:${PLACEHOLDER})@)[^\\s:@/<>{}"'\`]{3,100}@`
   + '(?!sha(?:256|512):)[A-Za-z0-9\\[]';
+
+// ---- values judged in code ----
+// A few rules match a shape that code and prose share (a name such as SECRET= or token: and what follows, Bearer and a
+// word); their match is kept only when its value looks like a secret. A pattern entry is [name, regex, check]: check(m,
+// text) gets the match and the text scanned, and a match it refuses is skipped.
+
+const VERSION = /^v?[0-9]+(?:\.[0-9]+)+(?:[-+][0-9A-Za-z.-]*)?$/;
+const DATE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}/;
+const PATH_LIKE = /^(?:(?:~|\.{1,2})\/|\/(?:home|usr|etc|var|opt|tmp|Users|mnt|srv|run|root|data|private|Volumes|app|workspace)\/)/;
+const DOTTED = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$/;
+// Names, not values: snake, kebab, camel, Pascal and upper-case words with at most a short number after them
+// (github_token_v2, generateRandomToken, AUTH_SECRET_2).
+const WORDY = [
+  /^[a-z]+(?:[_-][a-z]+)*(?:[_-]?v?[0-9]{1,3})?$/,
+  /^[a-z]*(?:[A-Z][a-z]+)+(?:V?[0-9]{1,3})?$/,
+  /^[A-Z]+(?:[_-][A-Z]+)*(?:[_-]?V?[0-9]{1,3})?$/,
+];
+
+function randomPart(s) {
+  return s.length >= 16 && /[0-9]/.test(s) && /[a-z]/.test(s) && /[A-Z]/.test(s);
+}
+
+// True when v looks like a secret rather than a name, a reference, a number, a date, a version or a path. loose: the
+// value of a password, where a word with a digit (Password1) counts.
+function looksSecret(v, loose) {
+  if (PLACEHOLDER_VALUE.test(v) || /^[0-9]+$/.test(v) || VERSION.test(v) || DATE.test(v) || PATH_LIKE.test(v)) {
+    return false;
+  }
+  if (DOTTED.test(v) && !v.split('.').some(randomPart)) return false;
+  if (!loose && WORDY.some((re) => re.test(v))) return false;
+  const digit = /[0-9]/.test(v);
+  const letter = /[A-Za-z]/.test(v);
+  if (digit) return letter;
+  // No digit: random base64, or mixed case with capitals together, as names rarely have them.
+  if (v.length >= 16 && /[a-z]/.test(v) && /[A-Z]/.test(v) && /[+/]|[A-Z]{2}/.test(v)) return true;
+  return loose && letter && /[!@#*^~?+/]/.test(v);
+}
+
+// A value assigned to a credential-like name: NAME=, name:, "name": , name =>, name := in env files, YAML, TOML, JSON,
+// INI and code. The name ends in secret, password, passwd, passphrase, token, api key, access key, private key, auth
+// key or pass (DB_PASS; not bypass), with at most two short suffixes (SECRET_KEY_BASE, password2, api_key_v2); a name
+// that goes on (token_type, tokenizer, passwordHash, secret_name) is none. The value is a run of up to 256 characters
+// without spaces, quotes, brackets, $, %, :, =, &, |, , or ; (so ${VAR}, <placeholder>, URLs and function calls end it
+// early), at least 12 long (8 for a password) and not followed by "(". The lookahead and back reference take the run
+// whole, so the pattern stays linear.
+const CRED_VALUE = '[^\\s"\'`<>{}()\\[\\]$%,;:|\\\\&=]';
+const CREDENTIAL = '(secret|passw(?:or)?d|passphrase|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key'
+  + '|(?<![a-z])pass)(?:[_-]?(?:key|base|value|b64|base64|hex|v?[0-9]{1,2})){0,2}'
+  + `["'\`]?[ \\t]{0,8}(?:=>|:=|[:=])[ \\t]{0,8}["'\`]?(?=(${CRED_VALUE}{8,256}))\\2(?!\\()`;
+
+function credentialValue(m) {
+  const loose = /^pass/i.test(m[1]);
+  return m[2].length >= (loose ? 8 : 12) && looksSecret(m[2], loose);
+}
+
+// Basic credentials are user:password in base64; prose such as "Basic configuration" decodes to no such text.
+function basicValue(m) {
+  const raw = Buffer.from(m[1], 'base64').toString('latin1');
+  if (!/^[\x20-\x7e]+$/.test(raw)) return false;
+  const at = raw.indexOf(':');
+  if (at < 0) return false;
+  const pass = raw.slice(at + 1);
+  return pass.length >= 3 && pass !== raw.slice(0, at) && !PLACEHOLDER_VALUE.test(pass);
+}
+
+// A distinctive prefix right after _ or - (load_hf_..., provider-xai-...) is also the end of a longer name; there the
+// token must hold a digit, as a key does and a CamelCase name does not.
+function digitAfterJoin(m, text) {
+  const c = text[m.index - 1];
+  return (c !== '_' && c !== '-') || /[0-9]/.test(m[0]);
+}
+
+// A Resend key has upper- and lower-case letters and digits after re_; snake_case names starting with re_ do not.
+function mixedBody(m) {
+  const body = m[0].slice(3);
+  return /[0-9]/.test(body) && /[a-z]/.test(body) && /[A-Z]/.test(body);
+}
+
+// The fixed start of an OpenSSH private key's body ("openssh-key-v1" and a zero byte, base64).
+const OPENSSH_B64 = 'b3BlbnNzaC1rZXktdjEA';
 
 const PEM_FIRST = '-----BEGIN [A-Z0-9 ]{0,40}(?:PRIVATE|SECRET) KEY(?: BLOCK)?-----';
 const SSH2_FIRST = '---- BEGIN SSH2 (?:ENCRYPTED )?PRIVATE KEY ----';
@@ -103,7 +187,7 @@ const PATTERNS = [
   ['github-token', new RegExp(L + 'gh[ousr]_[A-Za-z0-9]{36}', 'g')],
   ['stripe-key', new RegExp(L + '[rs]k_(?:live|test)_[A-Za-z0-9]{16,}', 'g')],
   ['riot-key', new RegExp(L + 'RGAPI-' + [8, 4, 4, 4, 12].map((n) => `[0-9a-fA-F]{${n}}`).join('-'), 'g')],
-  ['huggingface-token', new RegExp(L + 'hf_[A-Za-z0-9]{30,}', 'g')],
+  ['huggingface-token', new RegExp(L + 'hf_[A-Za-z0-9]{30,}', 'g'), digitAfterJoin],
   // The user id in base64 (23 to 28 characters), a timestamp and an HMAC, joined by dots. The id is a decimal number,
   // so its first four characters encode three digits: M, N or O, then T, j, z or D, and so on. That keeps long
   // CamelCase names with dots out. Every repeat is bounded, so a long run costs a few dozen steps per token start.
@@ -115,7 +199,7 @@ const PATTERNS = [
   ['pypi-token', new RegExp(L + 'pypi-AgE(?:IcHlwaS5vcmc|NdGVzdC5weXBpLm9yZw)[A-Za-z0-9_-]{50,}', 'g')],
   ['sendgrid-key', new RegExp(B + 'SG\\.[A-Za-z0-9_-]{22}\\.[A-Za-z0-9_-]{43}', 'g')],
   ['telegram-bot-token', new RegExp(B + '[0-9]{8,10}:AA[A-Za-z0-9_-]{33}', 'g')],
-  ['xai-key', new RegExp(L + 'xai-[A-Za-z0-9]{20,}', 'g')],
+  ['xai-key', new RegExp(L + 'xai-[A-Za-z0-9]{20,}', 'g'), digitAfterJoin],
   // 0.1.2. A PuTTY key file's first line; the rest of the file is a block (keySpans).
   ['putty-key', /PuTTY-User-Key-File-[0-9]{1,3}: *[A-Za-z0-9@.-]{3,}/g],
   // A minisign or rsign (Tauri updater) secret key file: this comment line, then the key line (keySpans). Signatures
@@ -145,6 +229,22 @@ const PATTERNS = [
   // boundary and an end of token after it.
   ['ntfy-token', new RegExp(B + 'tk_[a-z0-9]{29}(?![A-Za-z0-9_])', 'g')],
   ['url-password', new RegExp(URL_PASSWORD, 'g')],
+  // 0.1.4. A value assigned to a credential-like name, whatever its format (BETTER_AUTH_SECRET=, "clientSecret": ,
+  // CLOUDFLARE_API_TOKEN=, password2 = in an rclone dump, aws_secret_access_key = , _authToken=, session_token=).
+  ['credential-assignment', new RegExp(CREDENTIAL, 'gi'), credentialValue],
+  // Google OAuth access tokens and refresh tokens.
+  ['google-oauth-token', new RegExp(L + 'ya29\\.[A-Za-z0-9_-]{20,}', 'g')],
+  ['google-refresh-token', new RegExp(L + '1\\/\\/0[A-Za-z0-9_-]{20,}', 'g')],
+  ['resend-key', new RegExp(B + 're_[A-Za-z0-9_]{20,}', 'g'), mixedBody],
+  // HTTP credentials: a Bearer token that looks random, and Basic user:password.
+  ['bearer-token', new RegExp(L + '[Bb]earer[ \\t]{1,8}(?=([A-Za-z0-9._~+/-]{20,512}))\\1', 'g'),
+    (m) => looksSecret(m[1], false)],
+  ['basic-auth', new RegExp(L + '[Bb]asic[ \\t]{1,8}(?=([A-Za-z0-9+/]{8,1024}={0,2}))\\1(?![A-Za-z0-9+/=])', 'g'),
+    basicValue],
+  // A Telegram bot token in its API URL (/bot<id>:<token>/), where a letter comes before the id.
+  ['telegram-bot-url', /\/bot[0-9]{8,10}:AA[A-Za-z0-9_-]{33}/g],
+  // The body of an OpenSSH private key without its BEGIN line; its wrapped lines are a block (keySpans).
+  ['openssh-key-body', new RegExp(L + OPENSSH_B64 + '[A-Za-z0-9+/]{16,}', 'g')],
 ];
 
 function compile(extra) {
@@ -160,12 +260,225 @@ function compile(extra) {
 }
 
 function firstHit(text, patterns) {
-  for (const [name, re] of patterns || PATTERNS) {
+  for (const [name, re, check] of patterns || PATTERNS) {
     re.lastIndex = 0;
-    const m = re.exec(text);
-    if (m) return { pattern: name, index: m.index };
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (!check || check(m, text)) return { pattern: name, index: m.index };
+      re.lastIndex = m.index + 1;
+    }
   }
   return null;
+}
+
+// ---- encoded and split keys (0.1.4) ----
+// A key can be written so that no pattern sees it as it stands: with an HTML entity, %-, \u-, \x- or quoted-printable
+// encoding in it, with an invisible character (U+200B, U+00AD, a variation selector) or fullwidth letters in it, wrapped
+// over two lines, or in base64. Text that may hold one is scanned again in a decoded copy. A hit's index is mapped back
+// to the text as it stands, so line numbers stay right.
+
+// Replacements [{at, len, rep}] (in order, not overlapping) applied to text: {text, from(i)}, where from maps an index
+// of the new text to one of the old.
+function edited(text, edits, from0) {
+  if (!edits.length) return null;
+  const parts = [];
+  const outAt = [];
+  const inAt = [];
+  let last = 0;
+  let len = 0;
+  for (const e of edits) {
+    parts.push(text.slice(last, e.at));
+    len += e.at - last;
+    outAt.push(len);
+    inAt.push(e.at);
+    parts.push(e.rep);
+    len += e.rep.length;
+    last = e.at + e.len;
+    outAt.push(len);
+    inAt.push(last);
+  }
+  parts.push(text.slice(last));
+  const from = (i) => {
+    let lo = 0;
+    let hi = outAt.length - 1;
+    let k = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (outAt[mid] <= i) { k = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    // Inside a replacement its start; after one, the same distance from its end.
+    const at = k < 0 ? i : k % 2 === 0 && outAt[k + 1] > i ? inAt[k] : inAt[k] + (i - outAt[k]);
+    return from0 ? from0(at) : at;
+  };
+  return { text: parts.join(''), from };
+}
+
+// %XX of an ASCII character (%DB_USER% stays a name), entities, \u, \x, \/, a quoted-printable =3D, and a
+// quoted-printable soft line break (= at a line end) inside a token. A text whose only escapes are such %XX is decoded
+// by unescape(), at native speed, with the same result.
+const DECODE = new RegExp('&#[0-9]{1,7};|&#[xX][0-9A-Fa-f]{1,6};|&[A-Za-z]{2,8};|%[0-7][0-9A-Fa-f]'
+  + '|\\\\u\\{[0-9A-Fa-f]{1,6}\\}|\\\\u[0-9A-Fa-f]{4}|\\\\x[0-9A-Fa-f]{2}|\\\\/|=3[Dd]'
+  + '|(?<=[A-Za-z0-9+/_.-])=\\r?\\n(?=[A-Za-z0-9+/_.-])', 'g');
+const MAY_DECODE = /&#|&[A-Za-z]{2,8};|%[0-7][0-9A-Fa-f]|\\[ux/]|=3[Dd]|=\r?\n/;
+const NOT_PERCENT = /[&\\=]|%(?:[89A-Fa-f][0-9A-Fa-f]|u[0-9A-Fa-f]{4})/;
+const ENTITIES = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", lowbar: '_', hyphen: '-', dash: '-', minus: '-', period: '.',
+  colon: ':', equals: '=', sol: '/', bsol: '\\', plus: '+', num: '#', percnt: '%', commat: '@', excl: '!', nbsp: ' ',
+  tilde: '~', ast: '*', dollar: '$', lpar: '(', rpar: ')', comma: ',', semi: ';', quest: '?', verbar: '|',
+};
+
+function codePoint(n) {
+  return Number.isInteger(n) && n >= 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : null;
+}
+
+function decodeOne(t) {
+  if (t.startsWith('&#x') || t.startsWith('&#X')) return codePoint(parseInt(t.slice(3, -1), 16));
+  if (t.startsWith('&#')) return codePoint(parseInt(t.slice(2, -1), 10));
+  if (t[0] === '&') return ENTITIES[t.slice(1, -1).toLowerCase()] || null;
+  if (t[0] === '%') return String.fromCharCode(parseInt(t.slice(1), 16));
+  if (t.startsWith('\\u{')) return codePoint(parseInt(t.slice(3, -1), 16));
+  if (t.startsWith('\\u') || t.startsWith('\\x')) return codePoint(parseInt(t.slice(2), 16));
+  if (t === '\\/') return '/';
+  if (t[0] === '=') return t.length === 3 && t[1] === '3' ? '=' : '';
+  return null;
+}
+
+// One rewrite of text: every match of re replaced by rep(match, index, text), or kept when rep returns null. Without
+// map the new text, or null when nothing changed; with map {text, from} (see edited), from0 mapping further back.
+function rewrite(text, re, rep, map, from0) {
+  re.lastIndex = 0;
+  if (!map) {
+    const out = text.replace(re, (m, ...a) => {
+      const r = rep(m, a[a.length - 2], text);
+      return r === null ? m : r;
+    });
+    return out === text ? null : out;
+  }
+  const edits = [];
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const r = rep(m[0], m.index, text);
+    if (r !== null && r !== m[0]) edits.push({ at: m.index, len: m[0].length, rep: r });
+  }
+  return edited(text, edits, from0);
+}
+
+const decodeRep = (t) => decodeOne(t);
+
+// Invisible characters (Default_Ignorable_Code_Point: zero-width characters, the soft hyphen, variation selectors,
+// fillers, tag characters) are dropped; fullwidth ASCII and mathematical letters and digits become ASCII.
+const WIDE = /\p{Default_Ignorable_Code_Point}|[！-～]|[\u{1D400}-\u{1D7FF}]/gu;
+const MAY_WIDE = /\p{Default_Ignorable_Code_Point}|[！-～]|[\u{1D400}-\u{1D7FF}]/u;
+
+function wideRep(c) {
+  const cp = c.codePointAt(0);
+  if (cp >= 0xff01 && cp <= 0xff5e) return String.fromCharCode(cp - 0xfee0);
+  return cp >= 0x1d400 && cp <= 0x1d7ff ? c.normalize('NFKC') : '';
+}
+
+// A line end inside a token (a key wrapped over lines, also indented or quoted): the line before ends in a run of key
+// characters and the next starts with one, together at least 16 long and holding a letter and a digit. Prose lines
+// rarely end and start that way; a wrapped key nearly always does. Each run is walked at most 256 characters.
+const WRAP = /(?<=[A-Za-z0-9_+/=.-])\r?\n[ \t>]*(?=[A-Za-z0-9_+/=.-])/g;
+const KEYCH = /[A-Za-z0-9_+/=.-]/;
+
+function wrapRep(m, at, text) {
+  let a = at;
+  while (a > 0 && at - a < 256 && KEYCH.test(text[a - 1])) a--;
+  const end = at + m.length;
+  let b = end;
+  while (b < text.length && b - end < 256 && KEYCH.test(text[b])) b++;
+  const run = text.slice(a, at) + text.slice(end, b);
+  return run.length >= 16 && /[0-9]/.test(run) && /[A-Za-z]/.test(run) ? '' : null;
+}
+
+// The decoded text: entities, %XX (twice encoded too: %2541), \u, \x and quoted-printable decoded, invisible characters
+// dropped, fullwidth letters made ASCII, wrapped tokens joined. map: also the index map back to text.
+function normalize(text, map) {
+  let t = text;
+  let from = null;
+  let changed = false;
+  const step = (re, rep) => {
+    const r = rewrite(t, re, rep, map, from);
+    if (!r) return false;
+    if (map) {
+      t = r.text;
+      from = r.from;
+    } else t = r;
+    changed = true;
+    return true;
+  };
+  for (let i = 0; i < 3 && MAY_DECODE.test(t); i++) {
+    if (!map && !NOT_PERCENT.test(t)) {
+      // Only %-escapes of ASCII characters: unescape decodes them as DECODE does.
+      const u = unescape(t);
+      if (u === t) break;
+      t = u;
+      changed = true;
+    } else if (!step(DECODE, decodeRep)) break;
+  }
+  if (MAY_WIDE.test(t)) step(WIDE, wideRep);
+  if (t.includes('\n')) step(WRAP, wrapRep);
+  if (!changed) return null;
+  return map ? { text: t, from } : t;
+}
+
+// {text, from} or null when nothing in text decodes. The index map is built only when a hit asks for it.
+function normalized(text) {
+  const t = normalize(text, false);
+  if (t === null) return null;
+  let mapped = null;
+  return {
+    text: t,
+    from: (i) => {
+      if (!mapped) mapped = normalize(text, true);
+      return mapped ? mapped.from(i) : i;
+    },
+  };
+}
+
+// Runs of base64 (or base64url) of 24 characters or more that decode to printable text are scanned decoded, all of
+// them joined in one text; a hit's index is its run's start. Hashes, ids and binary data decode to bytes that are not
+// text.
+const B64_TEXT_RUN = /(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}/g;
+
+function printable(buf) {
+  for (const b of buf) if (b < 32 ? b !== 9 && b !== 10 && b !== 13 : b > 126) return false;
+  return true;
+}
+
+// {text, from} of the decoded runs, or null when there is none.
+function b64Decoded(text) {
+  if (text.length < 24) return null;
+  const parts = [];
+  const outAt = [];
+  const inAt = [];
+  let len = 0;
+  B64_TEXT_RUN.lastIndex = 0;
+  let m;
+  while ((m = B64_TEXT_RUN.exec(text)) !== null) {
+    const run = m[0];
+    if (run.length > (1 << 20) || (/[+/]/.test(run) && /[_-]/.test(run))) continue;
+    const buf = Buffer.from(run, 'base64');
+    if (buf.length < 16 || !printable(buf)) continue;
+    const d = buf.toString('latin1');
+    outAt.push(len);
+    inAt.push(m.index);
+    parts.push(d);
+    len += d.length + 1;
+  }
+  if (!parts.length) return null;
+  const from = (i) => {
+    let lo = 0;
+    let hi = outAt.length - 1;
+    let k = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (outAt[mid] <= i) { k = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return inAt[k];
+  };
+  return { text: parts.join('\n'), from };
 }
 
 // Returns the first hit as { pattern, index } or null. Values are never returned.
@@ -174,22 +487,41 @@ function scan(text, patterns) {
   const hit = firstHit(text, patterns);
   if (hit) return hit;
   const plain = unescaped(text);
-  return plain ? firstHit(plain, patterns) : null;
+  const plainHit = plain ? firstHit(plain, patterns) : null;
+  if (plainHit) return plainHit;
+  const norm = normalized(text);
+  const normHit = norm ? firstHit(norm.text, patterns) : null;
+  if (normHit) return { pattern: normHit.pattern, index: norm.from(normHit.index) };
+  const dec = b64Decoded(text);
+  const decHit = dec ? firstHit(dec.text, patterns) : null;
+  return decHit ? { pattern: decHit.pattern, index: dec.from(decHit.index) } : null;
 }
 
-function allHits(text, patterns, hits, seen) {
-  for (const [name, re] of patterns || PATTERNS) {
+function allHits(text, patterns, hits, seen, from) {
+  for (const [name, re, check] of patterns || PATTERNS) {
     re.lastIndex = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
-      const key = name + '\u0000' + m.index;
-      if (!seen.has(key)) {
-        seen.add(key);
-        hits.push({ pattern: name, index: m.index });
-      }
-      if (m[0].length === 0) re.lastIndex++;
+      if (!check || check(m, text)) {
+        const index = from ? from(m.index) : m.index;
+        const key = name + '\u0000' + index;
+        if (!seen.has(key)) {
+          seen.add(key);
+          hits.push({ pattern: name, index });
+        }
+        if (m[0].length === 0) re.lastIndex++;
+      } else re.lastIndex = m.index + 1;
     }
   }
+}
+
+// The texts a scan reads: the text, then the decoded copies that exist (escapes blanked, decoded, base64 runs). For
+// tests that time a pattern on all of them.
+function variants(text) {
+  if (!text) return [];
+  const norm = normalized(text);
+  const dec = b64Decoded(text);
+  return [text, unescaped(text), norm && norm.text, dec && dec.text].filter((v) => typeof v === 'string');
 }
 
 // All hits, for verify.
@@ -200,6 +532,10 @@ function scanAll(text, patterns) {
   allHits(text, patterns, hits, seen);
   const plain = unescaped(text);
   if (plain) allHits(plain, patterns, hits, seen);
+  const norm = normalized(text);
+  if (norm) allHits(norm.text, patterns, hits, seen, norm.from);
+  const dec = b64Decoded(text);
+  if (dec) allHits(dec.text, patterns, hits, seen, dec.from);
   return hits;
 }
 
@@ -230,9 +566,10 @@ const B64_FIRST = [
   ['private-key-b64', new RegExp(PEM_B64)],
   ['minisign-key-b64', new RegExp(L + MINISIGN_B64)],
   ['minisign-key-line', new RegExp(L + MINISIGN_LINE)],
+  ['openssh-key-body', new RegExp(L + OPENSSH_B64)],
 ];
 // The fixed text each of them holds: one test for the many lines that start none.
-const B64_ANY = new RegExp(`${b64Cores('-----BEGIN ').join('|')}|dW50cnVzdGVkIGNvbW1lbnQ6I|RWRTY0Iy|RWQAAEIy`);
+const B64_ANY = new RegExp(`${b64Cores('-----BEGIN ').join('|')}|dW50cnVzdGVkIGNvbW1lbnQ6I|RWRTY0Iy|RWQAAEIy|${OPENSSH_B64}`);
 const BASE64_RUN = /[A-Za-z0-9+/=]{20,}/;
 const BASE64_LINE = /^[A-Za-z0-9+/=]+$/;
 // A line of a wrapped base64 value: nothing but base64, padding only at its end. A full line has 20 characters or
@@ -277,6 +614,28 @@ function pemLine(line, i, open, spans) {
     } else at = i + 1;
   }
   return at;
+}
+
+// A PEM or OpenPGP END line with no BEGIN line before it (0.1.4): the key body above it, every line pure base64 (full
+// length, but the last) or a PEM header up to the first line that is not, is a block with it. An END line quoted in prose, with no body above
+// it, is none. The lines walked back are a body no earlier block took, so the walk stays linear.
+function endOnly(lines, line, i, spans) {
+  KEY_END.lastIndex = 0;
+  const end = KEY_END.exec(line);
+  if (!end) return;
+  KEY_BEGIN.lastIndex = 0;
+  const begin = KEY_BEGIN.exec(line);
+  if (begin && begin.index < end.index) return;
+  let j = i;
+  while (j > 0) {
+    const prev = lines[j - 1].includes('>') ? lines[j - 1].replace(QUOTE, '') : lines[j - 1];
+    const t = prev.trim();
+    // Only the last body line, right above the END line, may be shorter than a full one.
+    const body = WRAPPED.test(t) && (j === i || t.length >= FULL);
+    if (t === '' || KEY_MARK.test(prev) || !(body || KEY_HEADER.test(t))) break;
+    j--;
+  }
+  if (j < i) spans.push([j + 1, i + 1, 'private-key']);
 }
 
 function b64First(line) {
@@ -359,6 +718,7 @@ function keySpans(lines) {
       continue;
     }
     if (KEY_MARK.test(line)) {
+      if (!open) endOnly(lines, line, i, spans);
       open = pemLine(line, i, open, spans);
       kind = open ? 'pem' : null;
       if (open) continue;
@@ -379,8 +739,12 @@ function keySpans(lines) {
 // a pass that finds another rebuilds the index, so a doc indexed before a pattern existed (or was widened) loses the
 // chunks that pattern now drops, although the doc itself did not change.
 function signature(patterns) {
-  const text = (patterns || PATTERNS).map(([name, re]) => `${name}\u0000${re.source}\u0000${re.flags}`).join('\u0001');
+  // A check's source is part of it: a check that changes what it keeps changes the index as a regex does.
+  const text = (patterns || PATTERNS).map(([name, re, check]) => `${name}\u0000${re.source}\u0000${re.flags}`
+    + (check ? `\u0000${check.toString()}` : '')).join('\u0001');
   return require('crypto').createHash('sha256').update(text).digest('hex').slice(0, 16);
 }
 
-module.exports = { PATTERNS, compile, scan, scanAll, keySpans, mayHoldKey, signature };
+module.exports = {
+  PATTERNS, compile, scan, scanAll, keySpans, mayHoldKey, signature, looksSecret, normalized, variants,
+};

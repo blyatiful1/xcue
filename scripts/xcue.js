@@ -286,7 +286,12 @@ function forgetIndex(name, quiet) {
 function listIndex(cfg, indexer) {
   const r = indexer.listPass(cfg);
   const { quote } = require('./lib/pointer');
-  for (const f of r.files) out(quote(f.path));
+  // A path whose name holds a secret is not printed: the pass drops its chunks for the same reason (the title scan).
+  const patterns = require('./lib/secrets').compile(cfg.secrets && cfg.secrets.extra);
+  for (const f of r.files) {
+    const hit = require('./lib/secrets').scan(`${f.source}/${f.rel}\n${f.path}`, patterns);
+    out(hit ? `[path withheld: its name holds a secret (${hit.pattern})]` : quote(f.path));
+  }
   out(`${int(r.files.length)} files would be read (${pairs(countBy(r.files, 'source'))})`);
   out(`denied: ${pairs(r.denied)}`);
   const rules = r.rules || {};
@@ -459,7 +464,7 @@ function doctorMissingRoots(r, cfg, db) {
   if (!missing.length) return;
   let rows;
   try {
-    rows = db.prepare('SELECT source, kind, path, repo, ref FROM doc').all();
+    rows = db.prepare('SELECT source, kind, path, repo, ref, relpath FROM doc').all();
   } catch {
     return;
   }
@@ -1438,6 +1443,23 @@ function cmdMiss(argv) {
   if (pos.length !== 3) throw new UsageError('miss needs three arguments: "<question>" <path:lines> "<how found>"');
   const fields = pos.map(field);
   if (fields.some((f) => f === '')) throw new UsageError('miss: no argument may be empty');
+  // MISSES.md is read by people and by eval; a key pasted into a question must not land in it.
+  const secrets = require('./lib/secrets');
+  let patterns;
+  try {
+    const cfg = config.load();
+    patterns = secrets.compile(cfg && cfg.secrets && cfg.secrets.extra);
+  } catch {
+    patterns = secrets.PATTERNS;
+  }
+  const names = ['question', 'path:lines', 'how found'];
+  for (const [i, f] of fields.entries()) {
+    const hit = secrets.scan(f, patterns);
+    if (hit) {
+      throw new UsageError(`miss: the ${names[i]} argument holds what looks like a secret (${hit.pattern}); `
+        + 'nothing written');
+    }
+  }
   const { fmtMs } = require('./lib/dates');
   const line = `${fmtMs(Date.now(), false)} | ${fields.join(' | ')}`;
   const home = config.xcueHome();

@@ -198,9 +198,19 @@ function normalize(raw, home) {
   if (claudeDir) {
     // The fallback is under this config's own XCUE_HOME, not the shared ~/.xcue/index: two homes with such a config
     // would otherwise share one index and delete each other's docs, and ~ may be on a drive the user moved away from.
-    indexDir = path.join(cfg.xcueHome, 'index');
-    errors.push(`indexDir "${absolutePath(cfg.indexDir)}" is inside Claude Code's config folder ${claudeDir}; xcue keeps `
-      + `its index out of that folder, so ${indexDir} is used. Name a folder elsewhere`);
+    // An XCUE_HOME inside Claude Code's config folder has no such fallback: ~/.xcue/index is used then, when it is
+    // outside, and the message says where the index went either way.
+    const own = path.join(cfg.xcueHome, 'index');
+    const shared = resolvePath(DEFAULTS.indexDir);
+    const ownInside = insideClaudeConfig(own);
+    indexDir = ownInside && !insideClaudeConfig(shared) ? shared : own;
+    const where = insideClaudeConfig(indexDir)
+      ? `xcue found no folder outside it to fall back to (XCUE_HOME ${cfg.xcueHome} is inside it too), so ${indexDir} `
+        + 'is used, inside it'
+      : `xcue keeps its index out of that folder, so ${indexDir} is used`
+        + (ownInside ? ` (XCUE_HOME ${cfg.xcueHome} is inside it too)` : '');
+    errors.push(`indexDir "${absolutePath(cfg.indexDir)}" is inside Claude Code's config folder ${claudeDir}; ${where}. `
+      + 'Name a folder elsewhere');
   }
   cfg.indexDir = indexDir || resolvePath(DEFAULTS.indexDir);
   cfg.scopes = absolutePaths(cfg.scopes, 'scopes', errors);

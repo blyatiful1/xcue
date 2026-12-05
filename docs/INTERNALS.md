@@ -114,6 +114,12 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
   `recordProjects(xcueHome, folders) → boolean` adds folders (deduplicated by `normPath`, at most 32, the newest kept)
   with a temp file and a rename retried on EPERM, EACCES and EBUSY, writing only when one is new;
   `recordedProjects(xcueHome) → [abs]` reads it (`[]` when missing or unreadable; non-absolute entries dropped);
+  0.1.4: `claudeShape(dir, entries) → 'config' | 'project' | null` knows a Claude Code folder by its entries
+  (`history.jsonl` beside `projects`, or `projects` whose first 16 project folders include one with `<uuid>.jsonl`
+  beside a `<uuid>` folder: config; `<uuid>.jsonl` beside `<uuid>` in the folder itself: project), and the checker's
+  `learn(dir, dirents)`, which walk.js calls for every folder it lists before checking its entries, adds a config
+  folder to the config and projects rules (and to `learned()`, which `indexer.collect` records with `recordProjects`)
+  or a project folder's parent to the projects rule (this checker only);
   `envProjects()` gives this process's two, `$CLAUDE_CONFIG_DIR`'s first; `claudeProjects()` the one Claude Code uses
   in this environment; `PROJECTS_FILE`. `normPath` lower-cases, uses `/`, drops doubled and trailing slashes,
   strips a `\\?\` or `\\.\` prefix (`\\?\UNC\` becomes `//`), folds a drive's admin share on this computer
@@ -132,7 +138,7 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
   paths resolve with `path.win32` on every platform. `allow` beats `prefixes` only, never a name rule or an always
   path; a folder on the way to an allowed path is not denied by `prefixes` (so the walk can reach it), but its own
   files are.
-- **secrets.js**: `PATTERNS` (`[name, RegExp]`, 38 of them: `private-key` (PEM and OpenPGP first lines, `PRIVATE`
+- **secrets.js**: `PATTERNS` (`[name, RegExp, check?]`, 46 of them: `private-key` (PEM and OpenPGP first lines, `PRIVATE`
   or `SECRET`), `github-pat`, `github-fine-pat`, `anthropic-key`, `openai-key` (also `sk-proj-`, `sk-svcacct-`,
   `sk-admin-` keys, whose body holds `-` and `_`), `aws-access-key`, `slack-token`, `client-secret`, `jwt`,
   `google-oauth-secret`, `google-api-key`, `github-token` (`gho_`, `ghu_`, `ghs_`, `ghr_`), `stripe-key`, `riot-key`,
@@ -143,11 +149,28 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
   `PRIVATE KEY` or `SECRET KEY`; the cores are computed at load by `b64Cores`; no boundary, as in a bundle the key's
   first line sits inside the base64 text), `minisign-key-line`, `age-key`, `supabase-pat`, `openrouter-key`,
   `groq-key`, `ntfy-token`, `url-password` (from the literal `://`: user up to 64 characters, a password of 3 to 100
-  without `:`, `@` or white space that is no placeholder (`PLACEHOLDER`: placeholder words joined by `-`, `_` or `.`
-  with up to 4 digits after, runs of `x`, `*` or `.`, numbers, upper-case names, `$VAR`, `%VAR%`, `[..]`, the user
-  name again), then a host that is no `sha256:`/`sha512:` digest); names are stable, since `secret_hit` rows and
-  verify output carry them. Two token boundaries, each a single look-behind: `B` (`(?<![A-Za-z0-9_-])`, strict) for
-  the short or ambiguous prefixes (plain `sk-`, `SG.`, `tk_`, Discord and Telegram bot tokens), `L`
+  without `:`, `@` or white space that is no placeholder (`PLACEHOLDER`: lower-case placeholder words joined by `-`,
+  `_` or `.`, no digits after (0.1.4: `Password1` is a password), runs of `x`, `*` or `.`, numbers, upper-case names
+  (`-` allowed), `$VAR`, `%VAR%`, `[..]`, the user name again), then a host that is no `sha256:`/`sha512:` digest);
+  0.1.4: `credential-assignment` (`CREDENTIAL`, flag `i`: a name ending in secret, passw(or)d, passphrase, token,
+  api key, access key, private key, auth key or pass (`(?<![a-z])pass`), at most two suffixes of key, base, value,
+  b64, base64, hex or a short number, a separator of an optional quote, spaces, `=`, `:`, `=>` or `:=` and an optional
+  quote, all on one line, then a value of 8 to 256 characters without white space, quotes, brackets, `$`, `%`, `:`,
+  `=`, `&`, `|`, `,`, `;` or `\`, taken whole by a lookahead and a back reference so it stays linear, not followed by
+  `(`; check `credentialValue`: 12 characters at least, 8 for a password, and `looksSecret`), `google-oauth-token`
+  (`ya29.`), `google-refresh-token` (`1//0`), `resend-key` (`re_`, strict boundary; check: upper, lower and digit
+  after it), `bearer-token` (check `looksSecret`), `basic-auth` (check: the base64 decodes to printable `user:pass`
+  whose password is 3 characters or more, no placeholder and not the user name), `telegram-bot-url` (`/bot<id>:AA`),
+  `openssh-key-body` (the base64 of `openssh-key-v1\0`, also a `keySpans` first line). `looksSecret(v, loose)`
+  refuses placeholders (`PLACEHOLDER_VALUE`), numbers, versions, dates, paths from `~/`, `./`, `../` or a usual root,
+  dotted names (`process.env.X`) unless a part is random (16 characters with upper, lower and digit), and, unless
+  `loose` (a password), names (`WORDY`: snake, kebab, camel, Pascal and upper-case words with at most a 3-digit
+  number); then it wants a digit and a letter, or, without a digit, 16 characters of mixed case with `+`, `/` or two
+  capitals together (a password also takes a letter and a symbol). `huggingface-token` and `xai-key` have the check
+  `digitAfterJoin`: right after `_` or `-` the token must hold a digit (`load_hf_<CamelCase>` is a name). A check is
+  `check(m, text)`; a match it refuses is skipped (`lastIndex = m.index + 1`), and its source is part of
+  `signature()`. Names are stable, since `secret_hit` rows and verify output carry them. Two token boundaries, each a
+  single look-behind: `B` (`(?<![A-Za-z0-9_-])`, strict) for the short or ambiguous prefixes (plain `sk-`, `SG.`, `tk_`, Discord and Telegram bot tokens), `L`
   (`(?<![A-Za-z0-9])`, loose) for the distinctive ones, which may follow `-` or `_`; `openai-key` takes `L` and keeps
   the strict rule for its plain shape by a second look-behind after the literal `sk-`. Every pattern has only bounded
   repeats before its first unbounded one; `client-secret` uses the §5.6 unbounded separator run (spaces, tabs, quotes,
@@ -163,14 +186,25 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
   PuTTY key (`putty-key`) from its `PuTTY-User-Key-File-N:` line to `Private-MAC:`, its body being `Name:` lines and
   base64; a minisign or rsign secret key (`minisign-key`) as its comment line and the next line that is not blank,
   continued over wrapped base64 lines; a wrapped base64 value (`private-key-b64`, `minisign-key-b64`,
-  `minisign-key-line`, by the pattern its first line matches) over the lines after it that are pure base64, a line
-  under 20 characters being its last), `mayHoldKey(text)` (the cheap test before keySpans, the fixed text of every
+  `minisign-key-line`, `openssh-key-body`, by the pattern its first line matches) over the lines after it that are
+  pure base64, a line under 20 characters being its last; 0.1.4: an END line with no BEGIN line before it (`endOnly`)
+  takes the body above it, pure base64 lines of 20 characters or more (the line right above the END line may be
+  shorter) and PEM headers, up to the first line that is not; with no body line above it, none), `mayHoldKey(text)` (the cheap test before keySpans, the fixed text of every
   block's first line). `scan` and `scanAll` scan a text a second time with each escape blanked out (same length; an
   escaped `\n` or `\r` becomes line ends), when it holds one (`MAY_ESCAPE`): a URL-encoded character, also encoded
   twice or more (`%253D`), quoted-printable `=3D`, `=20`, `=22`, `=27`, a JSON or C escape (`\uXXXX`, `\xXX`, `\n`,
   `\"`, `\'`), and one to four underscores after no word character, so a key after any of them starts a token.
-  `signature(patterns) → 16 hex` (sha256 of each name, source and flags; `PATTERNS` when omitted). Never returns the
-  matched value.
+  0.1.4, a third scan of a decoded copy (`normalized(text) → {text, from(i)} | null`, `from` mapping an index back to
+  the text, built only when a hit asks for it): entities (`&#95;`, `&#x5f;`, a few named ones such as `&lowbar;`),
+  `%XX` of an ASCII character (`unescape()` when the text has no other escape), `\u`, `\u{}`, `\x`, `\/`,
+  quoted-printable `=3D` and a soft line break inside a token, up to three times (twice encoded); then
+  Default_Ignorable_Code_Point characters dropped, fullwidth ASCII and mathematical letters and digits made ASCII
+  (`WIDE`); then line ends inside a token joined (`WRAP`: the runs of key characters before and after, indentation and
+  `>` markers skipped, together at least 16 long with a letter and a digit, each walked at most 256 characters). A
+  fourth scan reads every run of 24 or more base64 or base64url characters that decodes to printable text, all of them
+  joined in one text (`b64Decoded`; a hit's index is its run's start). `variants(text)` lists the texts a scan reads,
+  for the timing tests. `signature(patterns) → 16 hex` (sha256 of each name, source, flags and check source; `PATTERNS`
+  when omitted). Never returns the matched value.
 - **mask.js**: `makeMasker(cfg) → (text) => text` (e-mail → `[email]`, phone → `[phone]` if `mask.phone`),
   `maskEmails(text)` (a linear hand-written scan equal to the §5.6 regex), `maskPhones(text)`, `emailSpans(text)`.
 - **terms.js**: `terms(text) → string` (forms joined by spaces), `termList(text)`, `pieces(text)`, `forms(piece)`,
@@ -315,6 +349,13 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
   names below the root come from the folder listing and are the same in both. On win32, `resolveFile` also checks the
   long names (the tail of `realpathSync.native`) of a path written with 8.3 short names (`PROJEC~1`, `SECRET~1`), folder
   by folder. Links are still never followed.
+- 0.1.4: `walkDir` calls `deny.learn(dir, dirents)` for every folder it lists, before it checks the entries, so a
+  Claude Code config or project folder no session recorded is known by its shape (deny.js). `linkFree(cfg, p) →
+  boolean`: false when the root of a dir source holding `p`, or a folder between it and `p`, is now a link, a junction
+  or no folder (a swap keeps the file's size and mtime); true when no dir source holds `p` or its root is missing. The
+  query-time refresh and `find`'s snippet use it. `sourceHolds(src, row)` (index --forget, doctor): the row is stored
+  under one of `sourceNames(src)` (its name and its `sourceByName` values) and is a file its walk takes (recursion,
+  `includeDirs`, `include`/`headers`; no depth bound), its file, or a blob of its repo and ref its globs take.
 - Also exported: `checkerFor(deny, root) → (abs, rel, isDir) → rule | null` (the deny check of paths below a root,
   real spelling included; git.js and the transcript keeper use it), `fileDenied(deny, file)` (a file source by its own
   path and its real spelling), `effectiveSource(src, rel)`, `headerFlag(src, rel) → false | true | null` (null: not in
@@ -401,8 +442,9 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   header}, errors}` — what a pass would read; reads no content and opens no index.
 - `forgetSource(cfg, name, opts?) → {removed, configured, purged, errors, ms} | {skipped: 'locked' | 'no-index'}` —
   `index --forget`: under the index lock, removes every doc stored under source `name` and, when `name` is a configured
-  source, every doc `walk.sourceHolds(src, row)` gives it (under its root, its file, or its repo and ref: a
-  `sourceByName` map may have stored them under another name); copies first, then originals, 500 per transaction with
+  source, every doc `walk.sourceHolds(src, row)` gives it (0.1.4: stored under `src.name` or a name its `sourceByName`
+  map gives, and a file its walk takes: under its root within its recursion, `includeDirs` and `include`/`headers`
+  globs, its file, or its repo and ref and globs; so not the docs of another source below its root); copies first, then originals, 500 per transaction with
   a heartbeat between, each through `removeDocIn` (a copy in another source is repointed or reindexed in its place);
   drops `name` from `meta.secrets_rescan`; then `settle` (merge, df refresh, freed pages, WAL). For a source whose
   folder is gone for good, which a pass keeps (`walk.missingRoot`) and `--full` refuses to drop.
@@ -487,7 +529,13 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   the shown ones, so those not checked yet are checked in turn, for up to 3 rounds (`REFRESH_ROUNDS`); the loop stops
   early when a round changes nothing. While `indexer.building()`, or when the DB is busy, the stale paths are
   appended to `<indexDir>/pending` instead, for the next pass; busy errors are not logged, others are logged as
-  `query-refresh`. The DB is closed before any snippet is read.
+  `query-refresh`. A file that became hard-linked, or whose path from its source root now goes through a link or
+  junction (`walk.linkFree`), is stale at any size, and its doc is removed by the refresh. 0.1.4, hook mode only: no
+  file is reindexed after `REFRESH_BUDGET_MS` (1500 ms, `opts.budgetMs` overrides it); the rest go to pending. Every
+  stale path not reindexed (budget, busy, building) leaves `res.hits`, and the hits the shown ones then hold that no
+  round checked are stat-checked (`staleFiles`, no reindex), queued and dropped when stale, until every shown hit is
+  checked; `res.silent` becomes `no-hits` when none is left. `refresh(cfg, hits, maxBytes, deadline) → {changed,
+  deferred}`. The DB is closed before any snippet is read.
 - `snippet(hit, forms, cfg) → {heading, snippet}` — read live from the file and decoded as the indexer decodes it
   (`chunk.decodeText`; git: `git cat-file blob <ref>:<rel>` with git.js's env and cwd): `heading` is the trail at
   `hit.start`, else of the first heading inside the range (empty for non-prose files); `snippet` starts at the first
@@ -512,7 +560,8 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   (the general categories Cc, Cf, Zl, Zp, Co, Cs and Cn: controls, DEL, line and paragraph separators, format
   characters such as bidi controls, zero-width characters, ZWJ and ZWNJ, U+00AD, U+180E and the tag characters
   U+E0000 to U+E007F, private-use, surrogate and unassigned code points; plus the Hangul fillers U+115F, U+1160,
-  U+3164, U+FFA0 and the variation selectors U+FE00 to U+FE0F and U+E0100 to U+E01EF) becomes `\uXXXX`, or
+  U+3164, U+FFA0 and the variation selectors U+FE00 to U+FE0F and U+E0100 to U+E01EF; since 0.1.4 every
+  Default_Ignorable_Code_Point too, which adds U+034F, U+17B4, U+17B5, U+180B to U+180D and U+180F) becomes `\uXXXX`, or
   `\u{XXXXX}` above U+FFFF (`pointer.escape`), and a path that holds
   anything outside letters, marks, digits and `._/\:@~+,=#%()[]{}-` goes in a Markdown code span). `pointer.key(hit) → display(hit, '')`, the seen-set key: the
   location without the cwd (the stored absolute path, or `repo@ref:relpath`, plus `:first-last`), so a `cd` in the

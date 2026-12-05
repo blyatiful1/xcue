@@ -284,12 +284,11 @@ test('nit: the compaction keeper does not keep a hard-linked file, and find with
     return;
   }
   assert.equal(transcript.keeper(env.cfg)(target), false);
-  // find: the indexed range of a file that is now hard-linked is not read back.
+  // find: a file that is now hard-linked is not read back; since 0.1.4 its query-time refresh drops the doc, so the
+  // hit is gone (regress-014, item 6).
   const r = env.cli(['find', 'velvetrook', '--json']);
   const hits = JSON.parse(r.out).hits;
-  const linked = hits.find((h) => h.path === target);
-  assert.ok(linked, r.out);
-  assert.equal(linked.snippet, '');
+  assert.equal(hits.find((h) => h.path === target), undefined, r.out);
   assert.match(hits.find((h) => h.path === plain).snippet, /velvetrook plain/);
 });
 

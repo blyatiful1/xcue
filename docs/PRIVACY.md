@@ -15,7 +15,8 @@ Two kinds of file are never indexed (rules `unsafeName` and `hardlink` in the de
 a file or folder whose name holds a control character (a newline included, which a git tree name may hold), DEL,
 a line or paragraph separator, a format character (bidi controls, zero-width characters, the joiners ZWJ and ZWNJ,
 the soft hyphen, U+180E, and the tag characters U+E0000 to U+E007F, which spell ASCII text invisibly), a variation
-selector, a Hangul filler, or a private-use or unassigned code point, since it could reach the session as more than a
+selector, a Hangul filler, any other default-ignorable code point (U+034F, U+17B4, U+17B5, U+180B to U+180F), or a
+private-use or unassigned code point, since it could reach the session as more than a
 path or as text no one sees; and a file with more than one name (a hard link), since its other name may be a
 transcript or a `.env` in a denied folder, which no path rule can see. Names with emoji sequences or Persian text often
 hold a joiner, so they are refused too; rename such a file to index it. Copy a note you want indexed instead of
@@ -38,7 +39,11 @@ Denied whatever the config says: `XCUE_HOME`, the index folder, every question s
 `xcue eval`, Claude Code's config folders (`~/.claude` and `$CLAUDE_CONFIG_DIR`) except Markdown files directly in
 them (`CLAUDE.md`) and their `skills`, `agents`, `commands`, `rules` and `output-styles` folders, so `history.jsonl`,
 `plans`, `todos`, file history, settings and whatever Claude Code adds later stay out; and in them `projects`
-(session transcripts and all other session data) except its memory folders. A config folder that is the home folder
+(session transcripts and all other session data) except its memory folders. A config folder no session recorded
+(another `CLAUDE_CONFIG_DIR`, a copy on another drive) is known by its shape when a walk meets it: `history.jsonl`
+beside a `projects` folder, or a `projects` folder whose project folders hold a transcript (`<uuid>.jsonl`) beside its
+session folder; the same rules hold for it, and the pass records it for the hooks. A walk that starts inside a
+projects folder knows a project folder the same way and reads only its memory folder. A config folder that is the home folder
 itself (`CLAUDE_CONFIG_DIR=~`) only loses the known session data (`history.jsonl`, `plans`, `todos`, `file-history`,
 settings and the like). Below such a projects folder only `<project>/memory` and what is under it is
 indexed, minus `.jsonl` files, `memory/logs`, `memory/sessions`, `memory/proposals` (reserved by Claude Code) and
@@ -70,18 +75,31 @@ OpenAI (project, service-account and admin keys included), OpenRouter, Groq, AWS
 Discord bot tokens and webhook URLs (also with an API version), Google API keys and OAuth client secrets,
 `client_secret` values (also URL-encoded), JWTs, Stripe keys and webhook secrets (`whsec_`), Supabase secret keys
 (`sb_secret_`) and personal access tokens (`sbp_`), Riot, Hugging Face, GitLab, npm, PyPI, SendGrid, Telegram bot,
-xAI and ntfy (`tk_`) tokens, and passwords in URLs (`scheme://user:password@host`; placeholders such as `password`,
-`changeme`, `<password>`, `$VAR`, `${VAR}`, `{{...}}`, `xxxx`, `****`, an upper-case name or the user name again are
-not hits, so `postgres://user:password@localhost/db` stays findable) (38 patterns). A prefix must start a token: it
+xAI and ntfy (`tk_`) tokens, Google OAuth access (`ya29.`) and refresh (`1//0`) tokens, Resend keys (`re_`), Telegram
+bot tokens in their API URL (`/bot<id>:<token>/`), the body of an OpenSSH private key without its BEGIN line,
+`Authorization: Bearer` tokens that look random and `Basic` user:password values, passwords in URLs
+(`scheme://user:password@host`; placeholders such as `password`, `changeme`, `<password>`, `$VAR`, `${VAR}`,
+`{{...}}`, `xxxx`, `****`, an upper-case name or the user name again are not hits, so
+`postgres://user:password@localhost/db` stays findable; a word with a capital or digits, such as `Password1` or
+`Supersecret2024`, is a password), and any value assigned to a credential-like name, whatever its format
+(`BETTER_AUTH_SECRET=...`, `"clientSecret": "..."`, `CLOUDFLARE_API_TOKEN=...`, `password2 = ...` in an rclone dump,
+`aws_secret_access_key = ...`, `_authToken=...`, `session_token=...`): a name ending in secret, password, passwd,
+passphrase, token, API key, access key, private key, auth key or pass, then `=`, `:`, `=>` or `:=`, then a value of at
+least 12 characters (8 for a password) that looks random; a reference (`process.env.X`, `${VAR}`, `<...>`), a name
+(`generateRandomToken`, `github_token_v2`), a number, a date, a version, a path or a placeholder is not one (46
+patterns). A key is also found when it is written so that no pattern sees it as it stands: with an HTML entity, `%`,
+`\u`, `\x` or quoted-printable encoding in it, with an invisible character or fullwidth letters in it, wrapped over two
+lines, or in base64; such text is scanned again decoded. A prefix must start a token: it
 may follow a space or punctuation, a URL-encoded character, also encoded twice (`key%3Dsk-...`, `key%253Dsk-...`), a
 quoted-printable `=3D`, a JSON or C escape (`\nsk-...`, `\u003dsk-...`, `\"`) or Markdown underscores
 (`__sk-...__`), but not a letter or digit. A distinctive prefix (`ghp_`, `sk-ant-`, `glpat-`, `AKIA` and the like)
 may also follow `-` or `_`, so `deploy-ghp_...` and `MY_KEY_sk-ant-...` are caught; a short one (plain `sk-`, `SG.`,
 `tk_`, Discord and Telegram bot tokens) may not, so `task-...` and `risk_...` names stay findable. A hit drops the
 chunk and records the doc, line and pattern name, never the value. A chunk inside a key block is dropped too, even
-when none of its lines looks like a key: a PEM or OpenPGP block or an ssh.com key from BEGIN to END, a PuTTY key from
-its first line to `Private-MAC`, a minisign key's comment line and the key line after it, and a wrapped base64 key
-from its first line through the pure base64 lines after it. A block quoted in Markdown (`> ` before every line) is one
+when none of its lines looks like a key: a PEM or OpenPGP block or an ssh.com key from BEGIN to END, a PEM body above
+an END line without its BEGIN line, a PuTTY key from its first line to `Private-MAC`, a minisign key's comment line and
+the key line after it, and a wrapped base64 key (also a bare OpenSSH body) from its first line through the pure base64
+lines after it. A block quoted in Markdown (`> ` before every line) is one
 block.
 Prose that only names a key format stays findable. `secrets.extra` adds your own patterns.
 

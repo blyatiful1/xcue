@@ -91,10 +91,14 @@ The hooks never block a prompt: on any error they exit 0, print nothing and appe
    A pass also removes session files not written for 7 days from `<indexDir>/sessions`: only files named and shaped
    as xcue writes them, so another program's files there are left alone.
 3. **At query time:** the files of the hits about to be shown are checked; a changed file is reindexed and the query
-   runs again, a file that is gone is dropped. `find` reindexes a changed file of any size, the prompt hook only
-   under 1 MB, to stay within its latency budget. After a refresh changes the index, the hits now shown are checked
-   as well, for up to 3 rounds. If the index is busy or a `--full` rebuild is running, the paths go to
-   `<indexDir>/pending` instead; a prompt never waits on a pass.
+   runs again, a file that is gone is dropped, and so is one that became a hard link or whose path now goes through
+   a link or junction (a folder swapped for one keeps the file's size and time). `find` reindexes a changed file of
+   any size, the prompt hook only under 1 MB, to stay within its latency budget. After a refresh changes the index,
+   the hits now shown are checked as well, for up to 3 rounds. If the index is busy or a `--full` rebuild is running,
+   the paths go to `<indexDir>/pending` instead; a prompt never waits on a pass. The prompt hook reindexes for at most
+   1.5 s and queues the rest; it does not show a hit whose file changed and was not reindexed (the time was up, the
+   index was busy or being rebuilt), and it checks the hits the last round moved into the shown ones before showing
+   them. Silence costs less than a pointer to text that moved.
 4. **Optional scheduled run**, which the plugin never installs:
 
    cron (Linux, macOS), with absolute paths because cron's `PATH` is short:
