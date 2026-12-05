@@ -10,6 +10,11 @@ Docs, tests and repository. The one change to the code is the Node.js version `d
 
 - The README is a short front page. The reference it held moved, unchanged in substance, to `docs/CONFIG.md`,
   `docs/HOOKS.md`, `docs/COMMANDS.md`, `docs/PRIVACY.md` and `docs/MEASUREMENT.md`.
+- The README follows xend's layout: the xcue wordmark as its header (light and dark variants in `docs/brand/`, with
+  the app-icon tile), install, why it works, the first session, what it does, privacy. The design reasoning moved
+  word for word to `docs/WHY.md`, the naming advice to `docs/NAMING.md`, the "what the session sees" table to the
+  top of `docs/HOOKS.md`, and running from a checkout to `docs/COMMANDS.md`. The README now gives the current
+  count of secret patterns, 46.
 - `.claude-plugin/marketplace.json` lists the repository as a marketplace, so
   `/plugin install xcue --marketplace blyatiful1/xcue` installs it.
 - `CONTRIBUTING.md`, `SECURITY.md`, a bug report template, and a workflow that runs the suite on Linux, macOS and

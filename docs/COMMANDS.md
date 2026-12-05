@@ -1,7 +1,7 @@
 # Commands
 
-The command line is `node --no-warnings scripts/xcue.js <command>`, `xcue` below (see the alias in the
-[README](../README.md#install)). Inside Claude Code the skills `/xcue:find`, `/xcue:index` and `/xcue:doctor` run the
+The command line is `node --no-warnings scripts/xcue.js <command>`, `xcue` below (see the alias under
+[Running it](#running-it)). Inside Claude Code the skills `/xcue:find`, `/xcue:index` and `/xcue:doctor` run the
 same commands.
 
 ```
@@ -25,6 +25,22 @@ xcue eval [<file>] [--misses] [--prompts <file> [--before-prompt]] [--json]
 | `stats` | from the pointer log and the transcripts: calls and how often the hook spoke per prompt kind, silence reasons, characters per epoch, pointers opened, latency, A/B arms |
 | `miss` | appends `YYYY-MM-DD \| question \| path:lines \| how found` to `<XCUE_HOME>/MISSES.md`; refuses (and writes nothing) when an argument holds what the secret scan takes for a key |
 | `eval` | retrieval eval of a question set; `--misses` reruns `MISSES.md`; `--prompts` dry-runs the hook over real prompts; `--before-prompt` (with `--prompts`) skips docs dated after each prompt |
+
+## Running it
+
+From a local checkout, for one session:
+
+```
+git clone https://github.com/blyatiful1/xcue.git
+claude --plugin-dir /path/to/xcue
+```
+
+The command line works without Claude Code too. An alias saves typing:
+
+```
+alias xcue='node --no-warnings /path/to/xcue/scripts/xcue.js'                    # bash, zsh
+function xcue { node --no-warnings C:\path\to\xcue\scripts\xcue.js @args }       # PowerShell
+```
 
 ## Exit codes
 
