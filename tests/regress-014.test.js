@@ -21,7 +21,7 @@ const secrets = require('../scripts/lib/secrets');
 const pointer = require('../scripts/lib/pointer');
 const deny = require('../scripts/lib/deny');
 const walk = require('../scripts/lib/walk');
-const { rmTree } = require('./portable');
+const { rmTree, limit } = require('./portable');
 
 delete process.env.XCUE_DRY;
 delete process.env.XCUE;
@@ -214,7 +214,7 @@ test('item 1: the generic rule is linear on adversarial input', () => {
         }
         best = Math.min(best, Number(process.hrtime.bigint() - t0) / 1e6);
       }
-      assert.ok(best < 50, `${n} on ${JSON.stringify(text.slice(0, 20))}: ${best.toFixed(1)} ms`);
+      assert.ok(best < limit(50), `${n} on ${JSON.stringify(text.slice(0, 20))}: ${best.toFixed(1)} ms`);
     }
   }
 });
@@ -232,7 +232,7 @@ test('the decoding behind the second and third scans stays linear', () => {
       secrets.scanAll(text, never);
       best = Math.min(best, Number(process.hrtime.bigint() - t0) / 1e6);
     }
-    assert.ok(best < 250, `${JSON.stringify(unit)}: ${best.toFixed(1)} ms`);
+    assert.ok(best < limit(250), `${JSON.stringify(unit)}: ${best.toFixed(1)} ms`);
   }
 });
 

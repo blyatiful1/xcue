@@ -23,6 +23,11 @@ Docs, tests and repository. The one change to the code is the Node.js version `d
 - The suite passes where the temp folder is reached through a link or a short name (macOS, where `/var` is a link;
   a Windows `TEMP` in 8.3 form): `tests/portable.js` sets the temp folder to its real spelling when it loads. Ten
   tests failed there before, on fixture paths only.
+- The linear-time tests hold on shared CI runners. Their millisecond limits (50 ms per pattern on 1 MB, and the
+  like) were measured on a developer machine; a GitHub runner took 64 ms and failed. `tests/portable.js` now gives
+  one factor, 4 when `CI` is set (or `XCUE_TIME_FACTOR`), that widens those limits; a regex that backtracks is
+  slower by orders of magnitude and still fails. On CI the doctor-order test also accepts a hook-latency warning,
+  which a Windows runner gave in three tries out of three.
 - The log-append test pins the journal's modified time. It compared the dates of an append with those of a full
   build, and failed when its run crossed a minute, since an undated head is dated by the file's modified time.
 

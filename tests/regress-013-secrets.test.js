@@ -5,6 +5,7 @@
 process.env.TZ = 'UTC';
 
 const test = require('node:test');
+const { limit } = require('./portable');
 const assert = require('node:assert/strict');
 
 const secrets = require('../scripts/lib/secrets');
@@ -556,7 +557,7 @@ test('every new or changed pattern runs within 50 ms on 1 MB adversarial inputs'
     assert.ok(text.length >= MB - 16, label);
     for (const p of patterns) {
       const ms = patternMs(text, p);
-      assert.ok(ms < 50, `${p[0]} on ${label}: ${ms.toFixed(1)} ms`);
+      assert.ok(ms < limit(50), `${p[0]} on ${label}: ${ms.toFixed(1)} ms`);
     }
   }
 });
@@ -573,10 +574,10 @@ test('the second scan and keySpans stay linear', () => {
   for (const unit of ESCAPED) {
     const text = fill(unit);
     const ms = bestMs(() => secrets.scanAll(text, never));
-    assert.ok(ms < 150, `blanking ${JSON.stringify(unit)}: ${ms.toFixed(1)} ms`);
+    assert.ok(ms < limit(150), `blanking ${JSON.stringify(unit)}: ${ms.toFixed(1)} ms`);
     for (const [n, re] of patterns) {
       const one = bestMs(() => { re.lastIndex = 0; while (re.exec(text) !== null) { /* count only */ } });
-      assert.ok(one < 50, `${n} on ${JSON.stringify(unit)}: ${one.toFixed(1)} ms`);
+      assert.ok(one < limit(50), `${n} on ${JSON.stringify(unit)}: ${one.toFixed(1)} ms`);
     }
   }
   const first = b64('-----' + 'BEGIN OPENSSH PRIVATE' + ' KEY-----\n' + r('b3Blbn', 4));
@@ -595,7 +596,7 @@ test('the second scan and keySpans stay linear', () => {
   for (const [label, lines] of Object.entries(shapes)) {
     const text = lines.join('\n');
     const ms = bestMs(() => { secrets.mayHoldKey(text); secrets.keySpans(lines); });
-    assert.ok(ms < 250, `keySpans on ${label}: ${ms.toFixed(1)} ms`);
+    assert.ok(ms < limit(250), `keySpans on ${label}: ${ms.toFixed(1)} ms`);
   }
 });
 

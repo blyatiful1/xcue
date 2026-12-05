@@ -3,6 +3,7 @@
 process.env.TZ = 'UTC';
 
 const { test } = require('node:test');
+const { limit } = require('./portable');
 const assert = require('node:assert/strict');
 
 const chunk = require('../scripts/lib/chunk');
@@ -221,7 +222,7 @@ test('chunk-8: path prefixes are kept up to 260 characters, so forms grow linear
   const t = ms(() => { f = forms(tok); });
   const size = f.reduce((n, s) => n + s.length, 0);
   assert.ok(size < tok.length + 30000, `forms hold ${size} characters`);
-  assert.ok(t < 200, `forms took ${t} ms`);
+  assert.ok(t < limit(200), `forms took ${t} ms`);
   assert.ok(f.includes(tok), 'the whole token is kept');
   assert.ok(f.includes('ab\\ab'));
   assert.ok(f.every((s) => s === tok || s.length <= 260), 'no prefix over 260 characters');
@@ -239,7 +240,7 @@ test('chunk-8: path prefixes are kept up to 260 characters, so forms grow linear
 
 test('chunk-8: version numbers are found in linear time and as before', () => {
   const t = ms(() => forms('a-' + '1'.repeat(100000)));
-  assert.ok(t < 1000, `forms took ${t} ms`);
+  assert.ok(t < limit(1000), `forms took ${t} ms`);
   assert.deepEqual(termList('rulings-0.9.0.md'), ['rulings-0.9.0.md', 'rulings', '0.9.0.md', 'rulings-0.9.0', '0.9.0', 'md']);
   const v = forms('v1.2.3-rc12.5..7.8.x');
   for (const want of ['1.2.3', '12.5', '7.8']) assert.ok(v.includes(want), want);
