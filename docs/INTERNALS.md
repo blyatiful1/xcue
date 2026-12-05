@@ -5,7 +5,7 @@ file says *which module does it and with what signature*. Section numbers (§) r
 code as built; when the two disagree, fix one of them.
 
 Conventions for all code:
-- CommonJS, `'use strict'`, Node 22.13+, zero npm dependencies. `node:sqlite` is only ever required lazily through
+- CommonJS, `'use strict'`, Node 22.16+, zero npm dependencies. `node:sqlite` is only ever required lazily through
   `store.requireSqlite()`, so a hook that has nothing to do exits before loading SQLite (§4). `child_process` is
   also loaded lazily on the prompt path (it costs a hook about 3 ms), and so is `secrets.js` in query.js (only `find`
   prints text; compiling the patterns cost the hook about 2 ms).

@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-Docs, tests and repository; no change to what xcue does.
+Docs, tests and repository. The one change to the code is the Node.js version `doctor` asks for.
+
+- The minimum Node.js is 22.16, not 22.13. Node 22.13 to 22.15 ship `node:sqlite` without FTS5, so every index and
+  search failed there with `no such module: fts5`; the first run of the suite on 22.13.0 showed it. `doctor`,
+  `package.json` and the docs now say 22.16.
 
 - The README is a short front page. The reference it held moved, unchanged in substance, to `docs/CONFIG.md`,
   `docs/HOOKS.md`, `docs/COMMANDS.md`, `docs/PRIVACY.md` and `docs/MEASUREMENT.md`.

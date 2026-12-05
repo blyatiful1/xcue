@@ -5,7 +5,7 @@ Markdown notes the answer is written down, without pasting any of it into the co
 
 [![tests](https://github.com/blyatiful1/xcue/actions/workflows/test.yml/badge.svg)](https://github.com/blyatiful1/xcue/actions/workflows/test.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![node >= 22.13](https://img.shields.io/badge/node-%3E%3D22.13-brightgreen.svg)
+![node >= 22.16](https://img.shields.io/badge/node-%3E%3D22.16-brightgreen.svg)
 ![dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen.svg)
 
 On each prompt, xcue searches a local full-text index with the prompt's words and adds at most three pointers
@@ -72,8 +72,8 @@ models it was compared with. The reasoning and the field evidence are in [docs/D
 
 ## Install
 
-**Requirements:** Node.js 22.13 or later, Claude Code with plugin support, and git only if you index git sources.
-No API key.
+**Requirements:** Node.js 22.16 or later (the first release whose built-in SQLite has FTS5; `xcue doctor` checks
+it), Claude Code with plugin support, and git only if you index git sources. No API key.
 
 Inside Claude Code (2.1.275 or later), in one step:
 

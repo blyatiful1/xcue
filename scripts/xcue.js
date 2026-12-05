@@ -22,7 +22,9 @@ const config = require('./lib/config');
 if (!('NoDefaultCurrentDirectoryInExePath' in process.env)) process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
 const NOTE = 'Hits are pointers, not facts: open the file at the lines shown before anything rests on them.';
-const MIN_NODE = [22, 13];
+// 22.16 is the first release whose built-in SQLite has FTS5 (22.13 to 22.15 have node:sqlite without it, and index
+// fails there with "no such module: fts5"). doctor tests FTS5 itself too, whatever the version.
+const MIN_NODE = [22, 16];
 const DAY_MS = 24 * 3600 * 1000;
 const SKILL_CUT_VERSION = '2.1.335';
 const SKILL_CUT_CHARS = 20000;

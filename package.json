@@ -7,7 +7,7 @@
   "homepage": "https://github.com/blyatiful1/xcue#readme",
   "repository": { "type": "git", "url": "git+https://github.com/blyatiful1/xcue.git" },
   "bugs": { "url": "https://github.com/blyatiful1/xcue/issues" },
-  "engines": { "node": ">=22.13" },
+  "engines": { "node": ">=22.16" },
   "bin": { "xcue": "scripts/xcue.js" },
   "scripts": {
     "test": "node --no-warnings --test \"tests/*.test.js\""

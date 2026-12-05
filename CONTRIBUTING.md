@@ -16,7 +16,7 @@ rather not share. For a way around the deny rules or the secret scan, do not ope
 
 ## Development setup
 
-xcue has no dependencies and no build step. You need Node.js 22.13 or later, and git for the tests of git sources.
+xcue has no dependencies and no build step. You need Node.js 22.16 or later, and git for the tests of git sources.
 
 ```
 git clone https://github.com/blyatiful1/xcue.git

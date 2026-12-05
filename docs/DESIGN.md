@@ -165,7 +165,8 @@ Examples: `SPEC-SEARCH-ENGINE-2026-12-02.md`, `CHECK-SPEC-SEARCH-ENGINE-2026-12-
 
 ## 4. Runtime and layout
 
-- Node 22.13 or later (`node:sqlite` without a flag) and zero npm dependencies. Nothing is downloaded at install and
+- Node 22.16 or later (`node:sqlite` without a flag, built with FTS5; 22.13 to 22.15 have the module without FTS5)
+  and zero npm dependencies. Nothing is downloaded at install and
   no key is needed. Measured on Node 22.23: FTS5, the `porter` and `unicode61 tokenchars` tokenizers,
   `contentless_delete` and `fts5vocab` all work.
 - Hook commands run `node --no-warnings ...`, because on Node 22 `node:sqlite` prints an ExperimentalWarning to
