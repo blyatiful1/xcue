@@ -10,7 +10,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const {
-  requireOption, killedHard, caseFolds, tryLinkFile, linkFile, NO_FILE_LINKS, native, rmTree,
+  requireOption, killedHard, caseFolds, tryLinkFile, linkFile, NO_FILE_LINKS, native, rmTree, steadySummary,
 } = require('./portable');
 
 const ROOT = path.join(__dirname, '..');
@@ -198,7 +198,7 @@ test('finding 7: XCUE_DOCTOR_CLAUDE=off: doctor starts no claude and says the ch
     const r = spawnSync(process.execPath, ['--no-warnings', CLI, 'doctor'], {
       cwd: fake.dir, env, encoding: 'utf8', timeout: 60000,
     });
-    return { ...r, summary: r.stdout.trim().split('\n').at(-1) };
+    return { ...r, summary: steadySummary(r.stdout) };
   };
   // With the check on, doctor runs the first claude on PATH, the fake: a missing marker below means "not run".
   const on = doctor({});
@@ -230,6 +230,8 @@ test('finding 7: the test files that run the CLI never start claude', { skip: NO
   const r = spawnSync(process.execPath, ['--no-warnings', '--test', ...files.map((n) => path.join(__dirname, n))], {
     cwd: ROOT, env, encoding: 'utf8', timeout: 300000,
   });
-  assert.equal(r.status, 0, String(r.stdout).slice(-3000) + r.stderr);
+  // The failing child tests first (the tail of a TAP run is its summary), then that tail.
+  const failed = String(r.stdout).split('\n').filter((l) => /^\s*not ok /.test(l)).join('\n');
+  assert.equal(r.status, 0, `${failed}\n${String(r.stdout).slice(-3000)}${r.stderr}`);
   assert.equal(fs.existsSync(fake.marker), false, `a test started claude (${files.join(' ')})`);
 });

@@ -28,6 +28,11 @@ Docs, tests and repository. The one change to the code is the Node.js version `d
   one factor, 4 when `CI` is set (or `XCUE_TIME_FACTOR`), that widens those limits; a regex that backtracks is
   slower by orders of magnitude and still fails. On CI the doctor-order test also accepts a hook-latency warning,
   which a Windows runner gave in three tries out of three.
+- Tests that compare two `doctor` summaries no longer fail when one run's hook-latency check warns and the other's
+  does not. That warning depends on how busy the machine is (a CI runner beside the rest of the suite), not on the
+  code, so `steadySummary` in `tests/portable.js` takes it out before comparing. After the 0.1.4 merge it failed
+  the macOS run and, through finding 7's re-run of the CLI test files, an Ubuntu run. Finding 7 now names the child
+  tests that failed, not only the tail of their output.
 - The log-append test pins the journal's modified time. It compared the dates of an append with those of a full
   build, and failed when its run crossed a minute, since an undated head is dated by the file's modified time.
 
