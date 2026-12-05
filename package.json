@@ -1,10 +1,13 @@
 {
   "name": "xcue",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "description": "Claude Code plugin: pointers into your local Markdown docs, from a local full-text index.",
   "license": "MIT",
   "private": true,
-  "engines": { "node": ">=22.13" },
+  "homepage": "https://github.com/blyatiful1/xcue#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/blyatiful1/xcue.git" },
+  "bugs": { "url": "https://github.com/blyatiful1/xcue/issues" },
+  "engines": { "node": ">=22.16" },
   "bin": { "xcue": "scripts/xcue.js" },
   "scripts": {
     "test": "node --no-warnings --test \"tests/*.test.js\""

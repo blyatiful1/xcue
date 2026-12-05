@@ -53,6 +53,24 @@ const KEYS = {
   'sendgrid-key': 'S' + 'G.' + r('aB3_-', 4) + 'aB' + '.' + r('aB3_-', 8) + 'aB3',
   'telegram-bot-token': '1234' + '56789' + ':A' + 'A' + r('aB3_-', 6) + 'aB3',
   'xai-key': 'x' + 'ai-' + r('aB3', 8),
+  // 0.1.2
+  'putty-key': 'PuTTY-User-Key' + '-File-3: ssh-ed25519',
+  'minisign-key': 'untrusted comment: ' + 'rsign encrypted secret key',
+  'minisign-key-b64': Buffer.from('untrusted comment: ' + 'minisign encrypted secret key\nRWQ').toString('base64'),
+  'supabase-secret': 'sb_' + 'secret_' + r('aB3_-', 5),
+  'stripe-webhook-secret': 'wh' + 'sec_' + r('aB3+/', 6),
+  'discord-webhook': 'https://discord.com/api/web' + 'hooks/' + '1234567890' + '12345678/' + r('aB3_-', 14),
+  'slack-webhook': 'https://hooks.slack' + '.com/services/' + 'T0000AAAA/' + 'B0000BBBB/' + r('aB3x', 6),
+  // 0.1.3
+  'ssh2-key': '---- ' + 'BEGIN SSH2 ENCRYPTED PRIVATE' + ' KEY ----',
+  'private-key-b64': Buffer.from('-----' + 'BEGIN OPENSSH PRIVATE' + ' KEY-----\nb3Blbn').toString('base64'),
+  'minisign-key-line': Buffer.from('Ed' + 'Sc' + 'B2' + r('\x01\x02\x03', 50)).toString('base64'),
+  'age-key': 'AGE-' + 'SECRET-KEY-' + '1' + r('QPZRY9X8', 7) + 'GF',
+  'supabase-pat': 'sb' + 'p_' + r('0a1b2c3d', 5),
+  'openrouter-key': 'sk-' + 'or-v1-' + r('0a1b2c3d', 8),
+  'groq-key': 'gs' + 'k_' + r('aB3d', 13),
+  'ntfy-token': 't' + 'k_' + r('a1b2c', 5) + 'd3e4',
+  'url-password': 'postgres://app' + ':' + 'hunter2Zx9' + '@db.example.com/main',
 };
 
 // More shapes per pattern: OpenAI project, service-account and admin keys, Stripe test and restricted keys, the other
@@ -141,11 +159,17 @@ test('a token boundary is required before the prefix', () => {
   assert.equal(secrets.scan('the task-abcdefghijklmnopqrstuvwxyz plan'), null);
   assert.equal(secrets.scan('MYAKIA' + r('A1B2', 4)), null);
   assert.equal(secrets.scan('x' + KEYS['github-pat']), null);
-  assert.equal(secrets.scan('_' + KEYS['google-api-key']), null);
+  // 0.1.3: a distinctive prefix may follow - or _ (deploy-ghp_..., MAPS_KEY_AIza...); a short or ambiguous one may not.
+  assert.equal(secrets.scan('x_' + KEYS['google-api-key']).pattern, 'google-api-key');
+  assert.equal(secrets.scan('a-_' + KEYS['google-api-key']).pattern, 'google-api-key');
+  assert.equal(secrets.scan('x_' + KEYS['openai-key']), null);
+  assert.equal(secrets.scan('a-' + KEYS['openai-key']), null);
+  const strict = ['discord-bot-token', 'sendgrid-key', 'telegram-bot-token'];
   for (const name of ['github-token', 'stripe-key', 'riot-key', 'huggingface-token', 'discord-bot-token', 'gitlab-token',
     'npm-token', 'pypi-token', 'sendgrid-key', 'telegram-bot-token', 'xai-key']) {
     assert.equal(secrets.scan('x' + KEYS[name]), null, name);
-    assert.equal(secrets.scan('-' + KEYS[name]), null, name);
+    if (strict.includes(name)) assert.equal(secrets.scan('-' + KEYS[name]), null, name);
+    else assert.equal(secrets.scan('-' + KEYS[name]).pattern, name);
     assert.ok(secrets.scan('"' + KEYS[name] + '"'), name);
   }
   // A bot id of 11 digits is no Telegram bot id: the digits must start the token.

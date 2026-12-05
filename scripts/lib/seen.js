@@ -136,7 +136,7 @@ function saltOf(state) {
 // within one session only, so the salt keeps the same prompt from having the same key in two sessions (a session file
 // cannot be linked to another by its prompts) and rules out a precomputed table of short prompts; it does not stop
 // someone who holds the session file from testing guesses one by one. Normalized: trimmed, every run of white space
-// one space. Claude Code 2.1.334 fires a scheduled task with its stored prompt as is (the fire time goes into a
+// one space. Claude Code 2.1.335 fires a scheduled task with its stored prompt as is (the fire time goes into a
 // separate scheduled_task_fire row of the transcript, not into the prompt), so the repeats of a check-in have equal
 // keys.
 function promptKey(text, salt) {
@@ -159,7 +159,57 @@ function addPrompt(state, key) {
   return state;
 }
 
-// Remove session files (and stray tmp files) not written for maxAgeMs. Returns how many were removed.
+// The names this module writes, and no other: fileFor gives <sanitized id>.json, save writes it through
+// <that name>.<pid>.<up to 8 base-36 characters>.tmp. cleanup deletes nothing else: indexDir is a configured folder,
+// and its "sessions" folder may hold another program's files (Claude Code keeps one of that name in its config folder).
+const SESSION_FILE = /^[A-Za-z0-9_-]{1,128}\.json$/;
+const TEMP_FILE = /^[A-Za-z0-9_-]{1,128}\.json\.\d{1,10}\.[0-9a-z]{0,8}\.tmp$/;
+// A state file is far smaller; a larger file is not read and stays.
+const MAX_STATE_BYTES = 64 * 1024 * 1024;
+
+// Whether the file holds a session state as save writes it under that name: version 1, a session id that sanitises
+// to the file's name, and the counters and lists of fresh(). Anything else (another program's JSON, a file that does
+// not parse) is not xcue's to delete.
+function isOwnState(file, name, size) {
+  if (size > MAX_STATE_BYTES) return false;
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return false;
+  }
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw) && raw.v === 1
+    && typeof raw.session === 'string' && sanitize(raw.session) + '.json' === name
+    && Number.isFinite(raw.epoch) && Number.isFinite(raw.chars) && Array.isArray(raw.pointers)
+    && typeof raw.updated === 'string';
+}
+
+const STATE_HEAD = '{"v":1,"session":"';
+
+// A stray temp file is ours when it is empty (a write that failed first) or starts as save() writes the state of the
+// session its name names; a file of another program with a name of the same shape is left alone.
+function isOwnTemp(file, name, size) {
+  if (size === 0) return true;
+  if (size > MAX_STATE_BYTES) return false;
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return false;
+  }
+  // A write cut off before the session name is ours too: its text is a prefix of what every state starts with.
+  if (STATE_HEAD.startsWith(text)) return true;
+  const m = /^\{"v":1,"session":("(?:[^"\\]|\\.)*")/.exec(text);
+  if (!m) return false;
+  try {
+    return sanitize(JSON.parse(m[1])) + '.json' === name.slice(0, name.indexOf('.json.') + 5);
+  } catch {
+    return false;
+  }
+}
+
+// Remove session files (and stray tmp files) not written for maxAgeMs: only files named as this module names them,
+// and only when their content is ours (isOwnState, isOwnTemp). Returns how many were removed.
 function cleanup(indexDir, maxAgeMs = MAX_AGE_MS) {
   if (isDry()) return 0;
   const dir = sessionsDir(indexDir);
@@ -168,11 +218,13 @@ function cleanup(indexDir, maxAgeMs = MAX_AGE_MS) {
   const cutoff = Date.now() - maxAgeMs;
   let removed = 0;
   for (const name of names) {
-    if (!name.endsWith('.json') && !name.endsWith('.tmp')) continue;
+    const state = SESSION_FILE.test(name);
+    if (!state && !TEMP_FILE.test(name)) continue;
     const file = path.join(dir, name);
     try {
       const st = fs.lstatSync(file);
       if (!st.isFile() || st.mtimeMs >= cutoff) continue;
+      if (state ? !isOwnState(file, name, st.size) : !isOwnTemp(file, name, st.size)) continue;
       fs.unlinkSync(file);
       removed++;
     } catch { /* raced with another process */ }

@@ -65,7 +65,7 @@ function skillName(v) {
   return name;
 }
 
-// On a name in both folders Claude Code loads the personal skill (checked in 2.1.334): its personal folder is
+// On a name in both folders Claude Code loads the personal skill (checked in 2.1.335): its personal folder is
 // $CLAUDE_CONFIG_DIR, else ~/.claude, and its skills come before the project's.
 function skillPath(name, ctx) {
   if (ctx.skillPaths.has(name)) return ctx.skillPaths.get(name);
@@ -321,9 +321,18 @@ function keeper(cfg, opts = {}) {
     }
     return false;
   };
+  // A hard-linked file is never read by a pass (walk counts it as 'hardlink'), so it is not kept either.
+  const linked = (abs) => {
+    if (!path.isAbsolute(abs)) return false;
+    try {
+      return walk.hardLinked(fs.statSync(abs));
+    } catch {
+      return false;
+    }
+  };
   return (abs) => {
     if (typeof abs !== 'string' || !abs) return false;
-    if (!cache.has(abs)) cache.set(abs, decide(abs));
+    if (!cache.has(abs)) cache.set(abs, decide(abs) && !linked(abs));
     return cache.get(abs);
   };
 }

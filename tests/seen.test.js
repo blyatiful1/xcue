@@ -145,13 +145,16 @@ test('newEpoch bumps the epoch and resets pointers, prompts and characters, keep
 test('cleanup removes session files older than the given age', () => {
   for (const id of ['old', 'new']) seen.save(cfg.indexDir, seen.load(cfg.indexDir, id));
   const dir = seen.sessionsDir(cfg.indexDir);
-  fs.writeFileSync(path.join(dir, 'stray.json.1.abc.tmp'), '{}');
+  fs.writeFileSync(path.join(dir, 'stray.json.1.abc.tmp'), '{"v":1,"session":"stray","epoch":0');
+  // A file of another program with a name of the same shape: its content is not a state, so it stays.
+  fs.writeFileSync(path.join(dir, 'other.json.2.abc.tmp'), '{}');
   fs.writeFileSync(path.join(dir, 'keep.txt'), 'x');
   const old = new Date(Date.now() - 8 * 24 * 3600 * 1000);
   fs.utimesSync(path.join(dir, 'old.json'), old, old);
   fs.utimesSync(path.join(dir, 'stray.json.1.abc.tmp'), old, old);
+  fs.utimesSync(path.join(dir, 'other.json.2.abc.tmp'), old, old);
   fs.utimesSync(path.join(dir, 'keep.txt'), old, old);
   assert.equal(seen.cleanup(cfg.indexDir, seen.MAX_AGE_MS), 2);
-  assert.deepEqual(fs.readdirSync(dir).sort(), ['keep.txt', 'new.json']);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['keep.txt', 'new.json', 'other.json.2.abc.tmp']);
   assert.equal(seen.cleanup(path.join(home, 'nowhere')), 0);
 });

@@ -183,9 +183,10 @@ test('gitEntries: include, headers, deny on <repo>/<rel>, links skipped', () => 
   const stats = {};
   const entries = git.gitEntries(src, deny.makeDeny(cfg), stats);
   const rels = entries.map((e) => e.rel).sort();
-  assert.deepEqual(rels, ['a b.md', 'docs/guide.md', 'docs/tool.sh', NL_NAME, UNI_NAME].sort());
-  assert.deepEqual(stats.denied, { dirNames: 1, nameAny: 1 });
-  assert.deepEqual(stats.files, { app: 5 });
+  // A name with a newline is denied (0.1.2): it would reach the session as more than a path.
+  assert.deepEqual(rels, ['a b.md', 'docs/guide.md', 'docs/tool.sh', UNI_NAME].sort());
+  assert.deepEqual(stats.denied, { dirNames: 1, nameAny: 1, unsafeName: 1 });
+  assert.deepEqual(stats.files, { app: 4 });
   const ab = entries.find((e) => e.rel === 'a b.md');
   assert.deepEqual(ab, {
     source: 'app', sourceName: 'app', kind: 'git', repo, ref: 'HEAD', rel: 'a b.md', abs: `${repo}@HEAD:a b.md`,
@@ -201,7 +202,7 @@ test('gitEntries: include, headers, deny on <repo>/<rel>, links skipped', () => 
   }, home);
   const stats2 = {};
   const e2 = git.gitEntries(cfg2.sources[0], deny.makeDeny(cfg2), stats2);
-  assert.deepEqual(e2.map((e) => e.rel).sort(), ['a b.md', NL_NAME, UNI_NAME].sort());
+  assert.deepEqual(e2.map((e) => e.rel).sort(), ['a b.md', UNI_NAME].sort());
   assert.equal(e2[0].abs.startsWith(`${repo}@v1:`), true);
-  assert.deepEqual(stats2.denied, { prefixes: 1, dirNames: 1, nameAny: 1 });
+  assert.deepEqual(stats2.denied, { prefixes: 1, dirNames: 1, nameAny: 1, unsafeName: 1 });
 });

@@ -90,6 +90,11 @@ function speak(cfg, res, state, cwd) {
   return { line, items: kept.map((c) => c.item), keys: kept.map((c) => c.key), hits: kept.map((c) => c.h) };
 }
 
+// The search took two words that are rare together as its rare evidence (query.js, rarePair).
+function byPair(res) {
+  return Array.isArray(res.rarePair) && res.rarePair.length > 0;
+}
+
 // ---- answers ----
 
 function parseAnswer(a) {
@@ -196,7 +201,7 @@ function evaluate(cfg, db, questions, opts = {}) {
     }
     rows.push({
       id: q.id, q: q.q, exact: q.exact, rank, top: hits.slice(0, K_SHORT).map((h) => pointer.display(h, cwd)),
-      hook: outcome, silent: said.silent || null, error: found.error || null,
+      hook: outcome, silent: said.silent || null, pair: byPair(hres), error: found.error || null,
     });
   }
   const metric = (kk) => {
@@ -211,10 +216,15 @@ function evaluate(cfg, db, questions, opts = {}) {
     return { k: kk, found: n, n: rows.length, recall: rows.length ? round(n / rows.length, 3) : 0, mrr: rows.length ? round(rr / rows.length, 3) : 0 };
   };
   const count = (o) => rows.filter((r) => r.hook === o).length;
+  const pair = (o) => rows.filter((r) => r.pair && r.hook === o).length;
   return {
     n: rows.length,
     metrics: [metric(k), metric(K_SHORT)],
-    hook: { k: hook.k, right: count('right'), silent: count('silent'), wrong: count('wrong'), silentBy },
+    hook: {
+      k: hook.k, right: count('right'), silent: count('silent'), wrong: count('wrong'), silentBy,
+      // Of the counts above, the questions where no word was rare alone and two were rare together.
+      pair: { right: pair('right'), silent: pair('silent'), wrong: pair('wrong') },
+    },
     rows,
   };
 }
@@ -389,13 +399,21 @@ function queuedRecord(obj, session, agent) {
   };
 }
 
-// A scheduled task's fire (checked in Claude Code 2.1.334): its prompt row is a meta row that carries wakeupSource
+// A scheduled task's fire (checked in Claude Code 2.1.335): its prompt row is a meta row that carries wakeupSource
 // ('schedule_wakeup' or 'loop_wakeup'), scheduledTaskId and turnOrigin 'scheduled'. UserPromptSubmit runs for it
 // with the task's prompt as is, and its hook input has no field that tells it from a typed prompt, so the hook
 // searches it; the dry run must too.
 function isScheduledRow(obj) {
   return (typeof obj.wakeupSource === 'string' && obj.wakeupSource !== '')
     || (typeof obj.scheduledTaskId === 'string' && obj.scheduledTaskId !== '') || obj.turnOrigin === 'scheduled';
+}
+
+// A row Claude Code wrote: every transcript row has a type. A prompt-record line ({prompt, session_id, ...}, the
+// shape of the hook's input) has none. A transcript row is never read by its prompt field: the system row of a
+// scheduled fire (subtype scheduled_task_fire) carries the first 200 characters of the task prompt there, next to the
+// meta user row of the same fire, and the two texts differ, so the fire would count twice.
+function isTranscriptRow(obj) {
+  return typeof obj.type === 'string' || typeof obj.subtype === 'string';
 }
 
 // ms of an ISO time (or of ms given as a number), else null.
@@ -408,7 +426,7 @@ function timeOf(v) {
 // prompt's ms (null when unknown); scheduled marks a scheduled task's fire, which the transcript tells apart.
 function recordOf(obj, fallbackSession) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-  if (typeof obj.prompt === 'string') {
+  if (typeof obj.prompt === 'string' && !isTranscriptRow(obj)) {
     return {
       prompt: obj.prompt, session: obj.session_id ? String(obj.session_id) : fallbackSession,
       agent: obj.agent_id ? String(obj.agent_id) : null, cwd: typeof obj.cwd === 'string' ? obj.cwd : null,
@@ -602,6 +620,7 @@ function runPrompts(cfg, file, opts = {}) {
   const silent = {};
   const scope = { in: 0, out: 0, unknown: 0 };
   const later = { pointers: 0, prompts: 0, undated: 0, dropped: beforePrompt };
+  const pair = { prompts: 0, spoke: 0 };
   const latencies = [];
   const searched = [];
   try {
@@ -637,6 +656,10 @@ function runPrompts(cfg, file, opts = {}) {
       const res = query.search(db, cfg, p.prompt, { mode: 'hook' });
       const said = sayBefore(cfg, res, ep, p, cwd, beforePrompt, later);
       latencies.push(sinceStart(t0));
+      if (byPair(res)) {
+        pair.prompts++;
+        if (!said.silent) pair.spoke++;
+      }
       if (said.silent) {
         silent[said.silent] = (silent[said.silent] || 0) + 1;
         continue;
@@ -664,6 +687,7 @@ function runPrompts(cfg, file, opts = {}) {
     silent,
     scope,
     later,
+    pair,
     charsPerEpoch: { epochs: perEpoch.length, p50: pct(perEpoch, 50), max: maxOf(perEpoch) },
     latencyMs: spread(latencies),
     hookProcessMs: measureHookProcess(cfg, searched, opts),
@@ -696,9 +720,14 @@ function formatQuestions(rep, title) {
   const h = rep.hook;
   out.push(`hook policy (k=${h.k}): right ${h.right}, silent ${h.silent}, wrong ${h.wrong}` +
     (h.silent ? ` (silent: ${counts(h.silentBy)})` : ''));
+  const hp = h.pair;
+  if (hp && hp.right + hp.silent + hp.wrong) {
+    out.push(`  of these, rare only as a word pair: right ${hp.right}, silent ${hp.silent}, wrong ${hp.wrong}`);
+  }
   if (rep.rows.length) out.push('', 'id | rank | hook | question | top hits');
   for (const r of rep.rows) {
-    out.push([r.id + (r.exact ? ' (exact)' : ''), r.rank ? String(r.rank) : '-', r.silent ? `silent:${r.silent}` : r.hook,
+    const how = (r.silent ? `silent:${r.silent}` : r.hook) + (r.pair ? ' (pair)' : '');
+    out.push([r.id + (r.exact ? ' (exact)' : ''), r.rank ? String(r.rank) : '-', how,
       cut(r.q, 60), r.top.join(' ; ') || '-'].join(' | '));
   }
   for (const w of rep.warnings || []) out.push(`warning: ${w}`);
@@ -713,6 +742,7 @@ function formatPrompts(rep) {
     return `${k} ${v.prompts} (spoke ${v.spoke}, pointers ${v.pointers}, chars ${v.chars})`;
   }).join('; ') : 'none'));
   out.push(`silent: ${counts(rep.silent)}`);
+  if (rep.pair) out.push(`rare only as a word pair: ${rep.pair.prompts} searched prompts, ${rep.pair.spoke} spoke`);
   out.push(`cwd in scope: ${rep.scope.in}, out of scope: ${rep.scope.out}, unknown: ${rep.scope.unknown}`);
   const lt = rep.later;
   if (lt) {

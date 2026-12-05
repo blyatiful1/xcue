@@ -242,10 +242,10 @@ test('cli-7: skill front matter values that start with a YAML indicator are quot
   }
 });
 
-// ---- cli-8: README says includeDirs needs recursive ----
+// ---- cli-8: the config reference says includeDirs needs recursive ----
 
-test('cli-8: the README says includeDirs works only with recursive: true', () => {
-  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+test('cli-8: docs/CONFIG.md says includeDirs works only with recursive: true', () => {
+  const readme = fs.readFileSync(path.join(ROOT, 'docs', 'CONFIG.md'), 'utf8');
   const at = readme.indexOf('`includeDirs`');
   assert.ok(at > 0);
   assert.match(readme.slice(at, at + 200), /`recursive: true`/);

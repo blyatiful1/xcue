@@ -14,6 +14,9 @@ Run, passing the user's options (none means `--changed`):
 node --no-warnings "${CLAUDE_PLUGIN_ROOT}/scripts/xcue.js" index [--changed|--full|--list] [--limit-files N]
 ```
 
+Pass only these options, and for `--limit-files` only a whole number. Anything else in the arguments is not put on
+the command line.
+
 - `--changed` (default): reads only files whose size or modified time changed, removes docs that are gone. Fast
   when little has changed.
 - `--full`: builds a fresh index next to the old one and swaps it in when done; searches keep working meanwhile.

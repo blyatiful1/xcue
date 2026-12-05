@@ -7,6 +7,27 @@ const path = require('path');
 
 const isWin = () => process.platform === 'win32';
 
+// Makes os.tmpdir() give the temp folder by its real spelling. A child's process.cwd() is always the real spelling, and
+// the deny rules know a folder by its configured and its real spelling, so a fixture path of a third spelling fails the
+// tests that print pointers relative to the cwd or compare the two spellings.
+// - macOS: TMPDIR is /var/folders/..., and /var is a link to /private/var.
+// - Windows: TEMP may be an 8.3 short name (C:\Users\RUNNER~1\AppData\Local\Temp on a GitHub runner).
+// Every fixture folder comes from os.tmpdir(), which reads the environment on each call (TMPDIR, or TEMP and TMP on
+// Windows), so the variables are set once, when this file loads, for this process and its children.
+function realTmpdir() {
+  const os = require('os');
+  let real;
+  try { real = fs.realpathSync.native(os.tmpdir()); } catch { return; } // a folder that cannot be resolved stays
+  if (real === os.tmpdir()) return;
+  if (isWin()) {
+    process.env.TEMP = real;
+    process.env.TMP = real;
+  } else {
+    process.env.TMPDIR = real;
+  }
+}
+realTmpdir();
+
 // `--require <file>` for NODE_OPTIONS. Node reads a double-quoted value there with backslash escapes, so a quoted
 // Windows path loses its separators ("C:\Users\me\spy.js" becomes "C:Usersmespy.js") and every child fails to start.
 // On Windows the path is written with forward slashes, which require accepts. It is quoted only when it holds a space

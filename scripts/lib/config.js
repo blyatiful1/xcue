@@ -20,7 +20,7 @@ const DEFAULTS = {
   hook: {
     k: 3, maxChars: 500, epochCapChars: 3000, budget: 300000, rareDf: 0.01,
     maxPromptChars: 4000, notifications: 'off', skipTags: ['task-notification'],
-    typo: false, ab: false,
+    typo: false, ab: false, rarePair: false,
   },
   compact: { changedSinceRead: true, maxPaths: 5, skillCut: true, skillCutChars: 20000, maxSkillCuts: 5 },
 };
@@ -117,7 +117,7 @@ function absolutePaths(list, key, errors) {
 // Typed options other than hook numbers, chunk sizes and paths: a value of the wrong type is an error and the default
 // is used, so a typo neither stops xcue nor changes what it does in silence.
 const BOOLEANS = [['deny', 'useDefaults'], ['mask', 'email'], ['mask', 'phone'], ['hook', 'typo'], ['hook', 'ab'],
-  ['compact', 'changedSinceRead'], ['compact', 'skillCut']];
+  ['hook', 'rarePair'], ['compact', 'changedSinceRead'], ['compact', 'skillCut']];
 const WHOLE = [['limits', 'maxFilesPerSource', 1], ['limits', 'maxDepth', 0], ['compact', 'maxPaths', 0],
   ['compact', 'maxSkillCuts', 0]];
 
@@ -142,6 +142,40 @@ function checkTypes(cfg, errors) {
   }
 }
 
+// The folders Claude Code keeps its own data in: ~/.claude and $CLAUDE_CONFIG_DIR when set. Each with its real
+// spelling too, so a folder reached through a link counts.
+function claudeConfigDirs() {
+  const { normPath, realSpelling } = require('./deny');
+  const env = process.env.CLAUDE_CONFIG_DIR;
+  const dirs = [path.join(homeDir(), '.claude')];
+  if (typeof env === 'string' && env.trim()) {
+    const e = expandHome(env.trim());
+    dirs.push(isAbsolute(e) ? resolvePath(e) : path.resolve(e));
+  }
+  const out = new Map();
+  for (const d of dirs) {
+    out.set(normPath(d), d);
+    const real = path.isAbsolute(d) ? realSpelling(d) : null;
+    if (real && !out.has(normPath(real))) out.set(normPath(real), d);
+  }
+  return out;
+}
+
+// The Claude config folder dir is in or equal to, or null. xcue writes its index there and a pass removes old session
+// files from <indexDir>/sessions; Claude Code has a sessions folder of its own in its config folder, so an index
+// there is refused. Letter case is ignored on every platform, as deny rules do.
+function insideClaudeConfig(dir) {
+  const { normPath, realSpelling } = require('./deny');
+  // A Windows path on another platform has no real spelling to look up.
+  const real = path.isAbsolute(dir) ? realSpelling(dir) : null;
+  const mine = [normPath(dir), ...(real ? [normPath(real)] : [])];
+  for (const [n, show] of claudeConfigDirs()) {
+    const below = n.endsWith('/') ? n : n + '/';
+    if (mine.some((m) => m === n || m.startsWith(below))) return show;
+  }
+  return null;
+}
+
 // Normalise a raw config object. Returns { ...cfg, errors: [], warnings: [] }; doctor reports both, and only errors
 // fail it. A warning is a setting that has no effect.
 function normalize(raw, home) {
@@ -157,8 +191,17 @@ function normalize(raw, home) {
   }
   const cfg = merge(DEFAULTS, input);
   cfg.xcueHome = home || xcueHome();
-  const indexDir = cfg.indexDir ? absolutePath(cfg.indexDir) : null;
+  let indexDir = cfg.indexDir ? absolutePath(cfg.indexDir) : null;
   if (cfg.indexDir && !indexDir) errors.push(`indexDir ${NOT_ABSOLUTE}`);
+  // Only a folder the config names is checked: the default is xcue's own.
+  const claudeDir = indexDir && isPlainObject(raw) && raw.indexDir !== undefined ? insideClaudeConfig(indexDir) : null;
+  if (claudeDir) {
+    // The fallback is under this config's own XCUE_HOME, not the shared ~/.xcue/index: two homes with such a config
+    // would otherwise share one index and delete each other's docs, and ~ may be on a drive the user moved away from.
+    indexDir = path.join(cfg.xcueHome, 'index');
+    errors.push(`indexDir "${absolutePath(cfg.indexDir)}" is inside Claude Code's config folder ${claudeDir}; xcue keeps `
+      + `its index out of that folder, so ${indexDir} is used. Name a folder elsewhere`);
+  }
   cfg.indexDir = indexDir || resolvePath(DEFAULTS.indexDir);
   cfg.scopes = absolutePaths(cfg.scopes, 'scopes', errors);
   cfg.include = arr(cfg.include);

@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const store = require('./store');
 const qt = require('./query-tokens');
-const { pieces, termList } = require('./terms');
+const { pieces, termList, forms: termForms } = require('./terms');
 const { comparable } = require('./dates');
 const { makeMasker } = require('./mask');
 const chunk = require('./chunk');
@@ -17,6 +17,10 @@ const FTS_LIMIT = 50;
 const FTS_LIMIT_FILTERED = 1000;
 const MAX_FORMS = 32;
 const MIN_RARE_DF = 20;
+// A word pair (section 6.4): words up to this many times the rare limit can be rare together, and the rarest this
+// many of them are tried.
+const PAIR_NEAR = 4;
+const PAIR_WORDS = 3;
 const REFRESH_MAX_BYTES = 1024 * 1024;
 const REFRESH_BUSY_MS = 50;
 const REFRESH_ROUNDS = 3;
@@ -45,6 +49,8 @@ function stmts(db) {
       // with the candidates in JS. A rowid list (IN, =) would make FTS5 set up the whole MATCH once per candidate;
       // one scan reads the same posting lists the first MATCH read, once.
       within: db.prepare('SELECT rowid FROM fts WHERE fts MATCH ? AND rowid BETWEEN ? AND ?'),
+      // Counts at most the limit: only "few or many" is asked.
+      upTo: db.prepare('SELECT count(*) AS n FROM (SELECT rowid FROM fts WHERE fts MATCH ? LIMIT ?)'),
       hit: db.prepare(HIT_SQL),
       vocab: db.prepare('SELECT doc FROM vocab WHERE term = ?'),
       near: db.prepare('SELECT term, n FROM df WHERE term >= ? AND term < ? AND length(term) BETWEEN ? AND ?'),
@@ -68,7 +74,7 @@ function hookOpts(cfg) {
 }
 
 function emptyResult(mode) {
-  return { mode, forms: [], selected: [], rare: [], hits: [], silent: null, error: null, typo: [] };
+  return { mode, forms: [], selected: [], rare: [], rarePair: [], hits: [], silent: null, error: null, typo: [] };
 }
 
 function dfOf(s, term) {
@@ -200,6 +206,59 @@ function ftsError(res, cfg, err) {
   return res;
 }
 
+// ---- rare as a pair (section 6.4) ----
+
+function andQuery(list) {
+  return list.map(qt.quote).join(' AND ');
+}
+
+// form -> index of the first prompt word it comes from. One word gives several forms ("go-live": go-live, go, live,
+// golive) that are in the same chunks by construction, so two of them say nothing together.
+function wordOf(text, maxChars) {
+  const out = new Map();
+  pieces(maxChars ? String(text || '').slice(0, maxChars) : String(text || '')).forEach((p, n) => {
+    for (const f of termForms(p)) for (const t of qt.ftsPieces(f)) if (!out.has(t)) out.set(t, n);
+  });
+  return out;
+}
+
+// The rare limit sits at a fixed share of the corpus, so a word just under it goes over with a few new chunks and the
+// hook would go silent on a question it answered. Two words of the prompt that are each a little too common can still
+// be rare together. Tried only when no selected form is in the index and rare: the rarest form of each of up to three
+// prompt words whose df is at most PAIR_NEAR times the limit, pairs in order of rarity, and the first pair that at
+// least one and at most rareMax chunks hold both of. Returns {forms, chunks} or null. At most three bounded counts
+// over short posting lists.
+function rarePair(s, cfg, text, q, picked, rareMax, maxChars) {
+  const near = picked.filter((i) => q.dfs[i] > rareMax && q.dfs[i] <= PAIR_NEAR * rareMax);
+  if (near.length < 2) return null;
+  const word = wordOf(text, maxChars);
+  const words = new Set();
+  const stemsSeen = new Set();
+  const cand = [];
+  // picked is rarest first, so each word is taken by its rarest form.
+  for (const i of near) {
+    // A form the typo fallback put in comes from no prompt word; it stands for itself.
+    const w = word.has(q.forms[i]) ? word.get(q.forms[i]) : q.forms[i];
+    if (words.has(w) || stemsSeen.has(q.stems[i])) continue;
+    words.add(w);
+    stemsSeen.add(q.stems[i]);
+    cand.push(q.forms[i]);
+    if (cand.length >= PAIR_WORDS) break;
+  }
+  const limit = Math.floor(rareMax) + 1;
+  try {
+    for (let b = 1; b < cand.length; b++) {
+      for (let a = 0; a < b; a++) {
+        const n = Number(s.upTo.get(andQuery([cand[a], cand[b]]), limit).n);
+        if (n >= 1 && n <= rareMax) return { forms: [cand[a], cand[b]], chunks: n };
+      }
+    }
+  } catch (e) {
+    log.error(cfg && cfg.xcueHome, 'fts-error', e);
+  }
+  return null;
+}
+
 // Forms, budget and rare forms of an OR query. Returns null when no form remains.
 function planOr(s, db, cfg, text, opts, res) {
   const hook = hookOpts(cfg);
@@ -224,10 +283,22 @@ function planOr(s, db, cfg, text, opts, res) {
   res.selected = picked.map((i) => q.forms[i]);
   res.rare = picked.filter((i) => q.dfs[i] <= rareMax).map((i) => q.forms[i]);
   res.postings = postings;
+  // A form with no postings counts as rare (and finds nothing); it is no evidence, so the pair is still tried.
+  if (opts.mode === 'hook' && hook.rarePair !== false && !picked.some((i) => q.dfs[i] > 0 && q.dfs[i] <= rareMax)) {
+    const pair = rarePair(s, cfg, text, q, picked, rareMax, hook.maxPromptChars);
+    if (pair) {
+      res.rarePair = pair.forms;
+      res.pairChunks = pair.chunks;
+      // Only chunks holding both words, ranked over every selected form (bm25 counts the two pair words twice, alike
+      // for every candidate).
+      return `(${andQuery(pair.forms)}) AND (${qt.orQuery(res.selected)})`;
+    }
+  }
   return qt.orQuery(res.selected);
 }
 
-// opts: {mode: 'hook'|'find', exact, k, since, pathPart, source, typo}.
+// opts: {mode: 'hook'|'find', exact, k, since, pathPart, source, typo}. In hook mode res.rarePair holds the two forms
+// that were rare together when none was rare alone (else []), and res.pairChunks the chunks holding both.
 function search(db, cfg, text, opts = {}) {
   const mode = opts.mode === 'hook' ? 'hook' : 'find';
   const hook = hookOpts(cfg);
@@ -246,7 +317,7 @@ function search(db, cfg, text, opts = {}) {
     res.silent = 'no-forms';
     return res;
   }
-  if (mode === 'hook' && !opts.exact && !res.rare.length) {
+  if (mode === 'hook' && !opts.exact && !res.rare.length && !res.rarePair.length) {
     res.silent = 'no-rare';
     return res;
   }
@@ -261,8 +332,10 @@ function search(db, cfg, text, opts = {}) {
       cands.push({ ...h, chunkId: Number(r.rowid), score: round6(r.s), order, superseded: !!h.superseded, exactId: false });
     });
     if (filtered) cands = cands.filter((c) => passesFilters(c, opts));
-    // When every selected form is rare, each hit already holds one and the second MATCH is not needed.
-    if (mode === 'hook' && !opts.exact && cands.length && res.rare.length < res.selected.length) {
+    // When every selected form is rare, each hit already holds one and the second MATCH is not needed; with a rare
+    // pair the query itself keeps only the chunks holding both words.
+    if (mode === 'hook' && !opts.exact && cands.length && !res.rarePair.length
+      && res.rare.length < res.selected.length) {
       const keep = withinIds(s, qt.orQuery(res.rare), cands);
       cands = cands.filter((c) => keep.has(c.chunkId));
     }
@@ -289,8 +362,9 @@ function search(db, cfg, text, opts = {}) {
 
 // ---- query-time freshness (section 5.8, item 3) ----
 
-// Paths among the hits whose file changed since indexing (under maxBytes) or is gone.
-function staleFiles(hits, maxBytes) {
+// Paths among the hits whose file changed since indexing (under maxBytes) or is gone. A file under a source root that
+// is missing (a drive that dropped out) is not gone: the index keeps it, as a pass does, and it is not checked.
+function staleFiles(cfg, hits, maxBytes) {
   const out = [];
   for (const h of hits) {
     if (h.kind !== 'file' || !h.path) continue;
@@ -298,7 +372,7 @@ function staleFiles(hits, maxBytes) {
     try {
       st = fs.lstatSync(h.path);
     } catch (e) {
-      if (e.code === 'ENOENT' || e.code === 'ENOTDIR') out.push(h.path);
+      if ((e.code === 'ENOENT' || e.code === 'ENOTDIR') && !require('./walk').missingRoot(cfg, h.path)) out.push(h.path);
       continue;
     }
     if (!st.isFile()) {
@@ -324,7 +398,7 @@ function pend(cfg, indexer, paths) {
 // Reindexes or removes stale hits inline. true when the index changed, so the search should run again. maxBytes: the
 // largest changed file reindexed inline (default: any size).
 function refresh(cfg, hits, maxBytes = Infinity) {
-  const todo = staleFiles(hits, maxBytes);
+  const todo = staleFiles(cfg, hits, maxBytes);
   if (!todo.length) return false;
   const indexer = require('./indexer');
   // A --full build is about to swap its own file in; writes to xcue.db now would be lost.
@@ -405,8 +479,17 @@ function readGitDoc(hit) {
 
 function readDoc(hit) {
   try {
-    // Decoded as the indexer decodes it, so the line numbers are the same.
-    return hit.kind === 'git' ? readGitDoc(hit) : chunk.decodeText(fs.readFileSync(hit.path));
+    if (hit.kind === 'git') return readGitDoc(hit);
+    // A file that became hard-linked since it was indexed may now hold another file's text: not read, as a pass
+    // would not read it (walk.hardLinked).
+    const fd = fs.openSync(hit.path, 'r');
+    try {
+      if (require('./walk').hardLinked(fs.fstatSync(fd))) return null;
+      // Decoded as the indexer decodes it, so the line numbers are the same.
+      return chunk.decodeText(fs.readFileSync(fd));
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     return null;
   }
@@ -464,7 +547,7 @@ function secretInRange(text, lines, start, end, patterns) {
   const secrets = require('./secrets');
   if (secrets.scan(lines.slice(start - 1, end).join('\n'), patterns)) return true;
   // Most docs hold no key block; only those pay for the walk over every line.
-  if (!text.includes('PRIVATE KEY-----')) return false;
+  if (!secrets.mayHoldKey(text)) return false;
   return secrets.keySpans(lines).some(([s, e]) => start <= e && end >= s);
 }
 
@@ -499,6 +582,6 @@ function snippet(hit, forms, cfg) {
 }
 
 module.exports = {
-  FTS_LIMIT, MAX_FORMS, MIN_RARE_DF, REFRESH_MAX_BYTES, SNIPPET_CHARS,
+  FTS_LIMIT, MAX_FORMS, MIN_RARE_DF, PAIR_NEAR, PAIR_WORDS, REFRESH_MAX_BYTES, SNIPPET_CHARS,
   search, run, snippet, refresh, within1, typoWords, cmpToolDate,
 };

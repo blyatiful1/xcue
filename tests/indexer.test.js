@@ -282,6 +282,12 @@ const JOURNAL = [
 test('log appends redo only the tail; earlier chunk ids stay', (t) => {
   const e = setup(t, { records: [{ type: 'log', match: 'JOURNAL.md', atRoot: true }] });
   const j = e.write('JOURNAL.md', JOURNAL);
+  // The head has no date in its text, so it is dated by the file's modified time, to the minute. An append keeps the
+  // head's row, and with it the date of the pass that wrote it, while a full build dates it by the file as it is then.
+  // The modified time is pinned, so both see the same minute whenever the test runs: without that the comparison
+  // with a full build below failed when the run crossed a minute.
+  const stamp = new Date(2026, 0, 5, 10, 0, 30);
+  fs.utimesSync(j, stamp, stamp);
   // Indexed after the journal, so a rewrite of the journal could not reuse its chunk ids.
   e.write('z.md', 'another file\n');
   e.pass();
@@ -290,6 +296,7 @@ test('log appends redo only the tail; earlier chunk ids stay', (t) => {
   assert.deepEqual(before.map((c) => [c.line_start, c.line_end]), [[1, 3], [5, 6], [8, 8]]);
 
   fs.appendFileSync(j, '4 Dec 2025 12:00: third entry about cherries\n');
+  fs.utimesSync(j, stamp, stamp);
   const r = e.pass();
   assert.equal(r.appended, 1);
   assert.equal(r.indexed, 1);
@@ -512,18 +519,25 @@ test('df refresh: empty df, more than 5% of chunks changed, or older than 24 h',
   r = e.pass();
   assert.equal(r.dfRefreshed, false);
 
-  // 2 chunk changes of 100 (one deleted, one inserted): not yet.
-  fs.writeFileSync(e.file('f000.md'), 'changed0 common\n');
+  // A new file only adds a chunk: 1 change of 101, not yet.
+  fs.writeFileSync(e.file('g000.md'), 'added0 common\n');
   r = e.pass();
   assert.equal(r.dfRefreshed, false);
-  assert.equal(e.get("SELECT value FROM meta WHERE key = 'chunks_changed'").value, '2');
-  // 2 more files: 6 changes in all, more than 5.
-  fs.writeFileSync(e.file('f001.md'), 'changed1 common\n');
-  fs.writeFileSync(e.file('f002.md'), 'changed2 common\n');
+  assert.equal(e.get("SELECT value FROM meta WHERE key = 'chunks_changed'").value, '1');
+  // A changed file deletes a chunk: the pass merges it out and refreshes df, so the removed word leaves df too.
+  fs.writeFileSync(e.file('f000.md'), 'changed0 common\n');
   r = e.pass();
   assert.equal(r.dfRefreshed, true);
+  assert.equal(r.purged, true);
   assert.equal(e.get("SELECT value FROM meta WHERE key = 'chunks_changed'").value, '0');
-  assert.ok(e.get("SELECT n FROM df WHERE term = 'changed1'"));
+  assert.equal(e.get("SELECT n FROM df WHERE term = 'word0'"), undefined);
+  assert.ok(e.get("SELECT n FROM df WHERE term = 'changed0'"));
+  // 6 new files, 6 changes of 107 chunks, more than 5%.
+  for (let i = 1; i <= 6; i++) fs.writeFileSync(e.file(`g00${i}.md`), `added${i} common\n`);
+  r = e.pass();
+  assert.equal(r.dfRefreshed, true);
+  assert.equal(r.purged, false);
+  assert.ok(e.get("SELECT n FROM df WHERE term = 'added1'"));
 
   e.exec("UPDATE meta SET value = ? WHERE key = 'df_at'", new Date(Date.now() - 25 * 3600 * 1000).toISOString());
   r = e.pass();
@@ -542,8 +556,9 @@ test('session files older than 7 days are removed', (t) => {
   fs.mkdirSync(dir, { recursive: true });
   const oldF = path.join(dir, 'old.json');
   const newF = path.join(dir, 'new.json');
-  fs.writeFileSync(oldF, '{}');
-  fs.writeFileSync(newF, '{}');
+  // Real session states: a pass removes only files xcue wrote (0.1.2).
+  const seen = require('../scripts/lib/seen');
+  for (const id of ['old', 'new']) seen.save(e.cfg.indexDir, seen.load(e.cfg.indexDir, id));
   setMtime(oldF, Date.now() - 8 * 24 * 3600 * 1000);
   const r = e.pass();
   assert.equal(r.sessionsRemoved, 1);

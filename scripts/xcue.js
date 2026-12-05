@@ -22,9 +22,11 @@ const config = require('./lib/config');
 if (!('NoDefaultCurrentDirectoryInExePath' in process.env)) process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
 const NOTE = 'Hits are pointers, not facts: open the file at the lines shown before anything rests on them.';
-const MIN_NODE = [22, 13];
+// 22.16 is the first release whose built-in SQLite has FTS5 (22.13 to 22.15 have node:sqlite without it, and index
+// fails there with "no such module: fts5"). doctor tests FTS5 itself too, whatever the version.
+const MIN_NODE = [22, 16];
 const DAY_MS = 24 * 3600 * 1000;
-const SKILL_CUT_VERSION = '2.1.334';
+const SKILL_CUT_VERSION = '2.1.335';
 const SKILL_CUT_CHARS = 20000;
 const LINEAR_INPUT = 1024 * 1024;
 const LINEAR_MS = 50;
@@ -173,7 +175,7 @@ function countNewlines(text, end) {
 // The location of a stored doc for output: git docs as repo@ref:relpath, files relative to the cwd when under it.
 function docShow(doc, cwd) {
   const pointer = require('./lib/pointer');
-  if (doc.kind === 'git') return `${doc.repo}@${doc.ref || 'HEAD'}:${doc.relpath}`;
+  if (doc.kind === 'git') return pointer.quote(`${doc.repo}@${doc.ref || 'HEAD'}:${doc.relpath}`);
   return pointer.docDisplay(doc.path, cwd);
 }
 
@@ -208,10 +210,15 @@ function pairs(obj) {
 function cmdIndex(argv) {
   const { opts, pos } = parseArgs(argv, {
     '--changed': 'bool', '--full': 'bool', '--list': 'bool', '--limit-files': 'value', '--quiet': 'bool',
+    '--forget': 'value',
   });
   noPositional(pos);
-  if (['changed', 'full', 'list'].filter((m) => opts[m]).length > 1) {
-    throw new UsageError('choose one of --changed, --full and --list');
+  if (['changed', 'full', 'list', 'forget'].filter((m) => opts[m] !== undefined && opts[m] !== false).length > 1) {
+    throw new UsageError('choose one of --changed, --full, --list and --forget');
+  }
+  if (opts.forget !== undefined) {
+    if (opts.limitFiles !== undefined) throw new UsageError('--limit-files works with --changed only, not --forget');
+    return forgetIndex(String(opts.forget), !!opts.quiet);
   }
   const limitFiles = opts.limitFiles === undefined ? undefined : intArg('--limit-files', opts.limitFiles, 1);
   // A --full pass builds a new index from what it reads, so a limit would swap in an index without the other docs.
@@ -241,7 +248,10 @@ function cmdIndex(argv) {
       : 'new index kept as xcue.db.new');
   }
   // A changed pass that found an index built with other secret patterns rebuilt it (indexer.scanOutdated).
-  if (res.rebuilt === 'secret-patterns') parts.push('rebuilt: the secret patterns changed');
+  if (res.rebuilt === 'secret-patterns') {
+    parts.push(res.rescanned ? 'rescanned in place: the secret patterns changed and a source could not be read'
+      : 'rebuilt: the secret patterns changed');
+  }
   out(`xcue index: ${parts.join(', ')}`);
   for (const b of res.bounds || []) out(`walk bound hit: ${boundText(b)}`);
   if (res.secretHits) out('chunks with a secret pattern were not indexed; xcue doctor counts them, the log names none');
@@ -253,9 +263,30 @@ function boundText(b) {
   return require('./lib/walk').boundText(b);
 }
 
+// index --forget <source>: the docs of a source whose folder is gone for good leave the index (indexer.forgetSource).
+function forgetIndex(name, quiet) {
+  if (!name.trim()) throw new UsageError('--forget needs a source name');
+  const cfg = loadConfig();
+  const res = require('./lib/indexer').forgetSource(cfg, name);
+  if (res.skipped === 'no-index') throw new Fail(`no index at ${cfg.indexDir}; nothing to forget`);
+  if (res.skipped === 'locked') {
+    if (!quiet) out('xcue index: another pass is running; nothing done');
+    return 1;
+  }
+  if (!res.removed && !res.configured) throw new Fail(`no source "${name}" in the config and no docs of it in the index`);
+  if (quiet) return 0;
+  out(`xcue index: forgot ${int(res.removed)} docs of source "${name}"${res.purged ? '; their text is merged out' : ''}`);
+  if (res.configured) {
+    out(`source "${name}" is still in the config: a pass reads its folder again once it exists; remove it from `
+      + `${config.configPath()} if it is gone for good`);
+  }
+  return 0;
+}
+
 function listIndex(cfg, indexer) {
   const r = indexer.listPass(cfg);
-  for (const f of r.files) out(f.path);
+  const { quote } = require('./lib/pointer');
+  for (const f of r.files) out(quote(f.path));
   out(`${int(r.files.length)} files would be read (${pairs(countBy(r.files, 'source'))})`);
   out(`denied: ${pairs(r.denied)}`);
   const rules = r.rules || {};
@@ -267,6 +298,13 @@ function listIndex(cfg, indexer) {
 }
 
 // ---- find ----
+
+// Indexed text as printed: control, format, bidi and other invisible characters as \uXXXX, line by line, so a file
+// cannot reorder or hide what find shows (the same set pointers escape).
+function shown(text) {
+  const { escape } = require('./lib/pointer');
+  return String(text || '').split('\n').map(escape).join('\n');
+}
 
 function snippetLines(text) {
   return String(text || '').split('\n').map((l) => l.trimEnd()).filter((l) => l.trim() !== '');
@@ -294,7 +332,7 @@ function cmdFind(argv) {
       rank: i + 1, pointer: pointer.display(h, cwd), path: h.path, kind: h.kind, repo: h.repo || null,
       ref: h.ref || null, relpath: h.relpath, source: h.source, start: h.start, end: h.end, score: h.score,
       date: h.date || null, toolDate: h.toolDate || null, superseded: !!h.superseded,
-      heading: mask(s.heading || ''), snippet: mask(s.snippet || ''),
+      heading: shown(mask(s.heading || '')), snippet: shown(mask(s.snippet || '')),
     };
   });
   let problem = null;
@@ -409,6 +447,36 @@ function probePattern(src) {
   }
 }
 
+// A source whose folder (or repo) is missing keeps its docs, and the hook still points at them: a pass cannot tell an
+// unmounted drive from a folder deleted for good. Each such source with docs is named, with the way out.
+function doctorMissingRoots(r, cfg, db) {
+  const walk = require('./lib/walk');
+  const gone = (p) => {
+    try { fs.statSync(p); return false; } catch { return true; }
+  };
+  const missing = cfg.sources.filter((s) => (s.kind === 'dir' && s.root && gone(s.root))
+    || (s.kind === 'file' && s.path && gone(path.dirname(s.path))) || (s.kind === 'git' && s.repo && gone(s.repo)));
+  if (!missing.length) return;
+  let rows;
+  try {
+    rows = db.prepare('SELECT source, kind, path, repo, ref FROM doc').all();
+  } catch {
+    return;
+  }
+  for (const src of missing) {
+    const n = rows.filter((row) => row.source === src.name || walk.sourceHolds(src, row)).length;
+    if (!n) continue;
+    const where = src.kind === 'dir' ? src.root : src.kind === 'file' ? path.dirname(src.path) : src.repo;
+    r.line('warn', `source "${src.name}": ${where} is missing, and the index keeps its ${int(n)} docs, which the hook `
+      + `still points at. If it is gone for good: xcue index --forget ${shellWord(src.name)}, then remove the source `
+      + 'from the config');
+  }
+}
+
+function shellWord(s) {
+  return /^[A-Za-z0-9._:/@+-]+$/.test(s) ? s : `'${String(s).replace(/'/g, "'\\''")}'`;
+}
+
 function sourceProblem(src) {
   const isDir = (p) => {
     try { return fs.statSync(p).isDirectory(); } catch { return false; }
@@ -450,7 +518,9 @@ function sourceAlways(src, deny) {
   for (const p of paths) {
     const at = deny.alwaysDenied(p, src.kind !== 'file');
     if (!at) continue;
-    const what = at.projects ? 'always denied but for the memory folders of its projects' : 'always denied';
+    const what = at.projects ? 'always denied but for the memory folders of its projects'
+      : at.config ? 'Claude Code\'s config folder, where only *.md files directly in it and the skills, agents, '
+        + 'commands, rules and output-styles folders are indexed' : 'always denied';
     return `${paths[0]} is under ${at.path}, which is ${what}, so nothing there is indexed`;
   }
   return null;
@@ -470,8 +540,15 @@ function sourceProjects(src, deny) {
     }
     // Every projects folder the source holds, so the one Claude Code uses (it may be $CLAUDE_CONFIG_DIR's) is named.
     const where = at.map((a) => a.path).join(' and ');
+    // A source at or above the config folder that holds the projects folder reads that config folder's allowed
+    // parts too (deny.js configPasses), so the line names them.
+    const { normPath } = require('./lib/deny');
+    const configs = at.filter((a) => !a.inside && normPath(a.path) !== normPath(p)).map((a) => path.dirname(a.path));
+    const config = configs.length ? `; in Claude Code's config folder ${configs.join(' and ')}, the *.md files directly `
+      + 'in it (such as CLAUDE.md) and the skills, agents, commands, rules and output-styles folders are indexed, and '
+      + 'nothing else' : '';
     return ['--', `only the memory folders below ${where} are indexed (<project>/memory); transcripts and other `
-      + 'session data stay denied'];
+      + `session data stay denied${config}`];
   }
   return null;
 }
@@ -569,6 +646,15 @@ function doctorIndex(r, cfg, store) {
 function doctorPassStats(r, ps) {
   r.line('--', `last pass read: ${pairs(ps.files)}`);
   r.line('--', `denied in the last pass: ${pairs(ps.denied)}`);
+  const denied = ps.denied || {};
+  if (denied.hardlink) {
+    r.line('warn', `${int(denied.hardlink)} files were not indexed because they are hard links (more than one name); `
+      + 'another name of the same file may be in a denied folder. Copy a note you want indexed instead of linking it');
+  }
+  if (denied.unsafeName) {
+    r.line('warn', `${int(denied.unsafeName)} files or folders were not indexed because their name holds a control, `
+      + 'bidi or zero-width character, which could reach the session as more than a path; rename them');
+  }
   const bounds = Array.isArray(ps.bounds) ? ps.bounds : [];
   if (!bounds.length) r.line('ok', 'walk bounds: none hit');
   else {
@@ -695,6 +781,11 @@ function doctorSecrets(r, cfg) {
   if (indexer.scanOutdated(cfg, indexer.scanSignature(cfg))) {
     r.line('warn', 'secret patterns: the index was built with other patterns (or by xcue 0.1.0), so it may still hold '
       + 'chunks they now drop; the next index pass rebuilds it, or run: xcue index');
+  }
+  const rescan = indexer.rescanPending(cfg);
+  if (rescan.length) {
+    r.line('warn', `secret patterns: the docs of ${rescan.join(', ')} were scanned with older patterns and could not `
+      + 'be read when they changed (an offline source); the first index pass that can read them rescans them');
   }
   extra.forEach((src, i) => {
     const res = probePattern(src);
@@ -862,6 +953,7 @@ function cmdDoctor(argv) {
   if (notInEnv) r.line('info', notInEnv);
 
   const db = sqliteOk ? doctorIndex(r, cfg, store) : null;
+  if (db) doctorMissingRoots(r, cfg, db);
   // The index is closed before the slow checks (pattern probes, three hook runs): on Windows an open reader makes the
   // swap of a --full fail.
   let prompt;
@@ -1048,7 +1140,7 @@ function cmdVerify(argv) {
     } catch (e) {
       // Not read is not checked: verify cannot pass on it (a doc that is simply gone is the exception below).
       failed++;
-      unreadable.push(`${docShow(d, cwd)}: ${e.message}`);
+      unreadable.push(`${docShow(d, cwd)}: ${shown(e.message)}`);
       continue;
     }
     if (text === null) {
@@ -1072,7 +1164,7 @@ function cmdVerify(argv) {
       };
       for (const h of secrets.scanAll(seg, patterns)) report(c.line_start + countNewlines(seg, h.index), h.pattern);
       const span = spans.find(([s, e]) => c.line_start <= e && c.line_end >= s);
-      if (span) report(Math.max(c.line_start, span[0]), 'private-key');
+      if (span) report(Math.max(c.line_start, span[0]), span[2] || 'private-key');
     }
   }
   for (const f of findings) out(f);

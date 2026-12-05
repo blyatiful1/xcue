@@ -13,26 +13,61 @@ function int(n) {
   return String(Math.trunc(Number(n)));
 }
 
+// Characters that must never reach the session as they are in a path: controls (Cc: a newline would start a line of
+// its own in the hook's context), format characters (Cf: bidi controls, zero-width characters, the soft hyphen, the
+// BOM, and the tag characters U+E0000 to U+E007F, which spell ASCII text invisibly), line and paragraph separators,
+// private-use, surrogate and unassigned code points, the Hangul fillers (letters that show nothing) and the variation
+// selectors (marks that show nothing). By Unicode property, so no invisible range is missed by a list. Walks deny such
+// names (deny.js, rule unsafeName); display escapes them in docs an older index still holds. ZWJ and ZWNJ are Cf too,
+// so a name with an emoji sequence or Persian text is denied as well; doctor counts it.
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cs}\p{Cn}\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
+const UNSAFE_G = new RegExp(UNSAFE.source, 'gu');
+// A path made of these alone shows bare; any other character (a space, a quote, a backtick, $, ;, the separator ·)
+// puts it in backticks, so the reader sees where it ends and a file name cannot pass for more pointers or for text.
+const SAFE = /^[\p{L}\p{M}\p{N}._/\\:@~+,=#%()[\]{}-]*$/u;
+
+// Text with every UNSAFE character written as \uXXXX (\u{XXXXX} above U+FFFF), for any output a model may read:
+// find's heading and snippet, index --list.
+function escape(text) {
+  return String(text).replace(UNSAFE_G, (c) => {
+    const cp = c.codePointAt(0);
+    return cp > 0xffff ? `\\u{${cp.toString(16)}}` : '\\u' + cp.toString(16).padStart(4, '0');
+  });
+}
+
+// The path as a pointer shows it: unsafe characters escaped, and in a Markdown code span (backticks, more than any
+// run of backticks inside) when it holds anything but SAFE characters.
+function quote(doc) {
+  const s = escape(doc);
+  if (s === doc && SAFE.test(s)) return s;
+  const runs = s.match(/`+/g);
+  const fence = '`'.repeat(runs ? Math.max(...runs.map((r) => r.length)) + 1 : 1);
+  const pad = s.startsWith('`') || s.endsWith('`') ? ' ' : '';
+  return fence + pad + s + pad + fence;
+}
+
 function isWinPath(p) {
   return typeof p === 'string' && (/^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\]/.test(p));
 }
 
 // Relative to cwd when the doc is under it, else absolute. Windows paths are handled on any platform, so a
-// different drive stays absolute.
+// different drive stays absolute. Quoted as quote() says.
 function docDisplay(abs, cwd) {
-  if (!abs || !cwd) return abs || '';
+  if (!abs) return '';
+  if (!cwd) return quote(abs);
   const P = isWinPath(abs) || isWinPath(cwd) ? path.win32 : path.posix;
   const rel = P.relative(cwd, abs);
-  if (!rel || rel === '..' || rel.startsWith('..' + P.sep) || P.isAbsolute(rel)) return abs;
-  return rel;
+  if (!rel || rel === '..' || rel.startsWith('..' + P.sep) || P.isAbsolute(rel)) return quote(abs);
+  return quote(rel);
 }
 
 function gitDoc(hit) {
-  if (hit.repo && typeof hit.relpath === 'string') return `${hit.repo}@${hit.ref || 'HEAD'}:${hit.relpath}`;
-  return hit.path;
+  if (hit.repo && typeof hit.relpath === 'string') return quote(`${hit.repo}@${hit.ref || 'HEAD'}:${hit.relpath}`);
+  return quote(hit.path || '');
 }
 
-// 'path:first-last'; git: '<absolute repo>@<ref>:<relpath>:<first>-<last>'.
+// 'path:first-last'; git: '<absolute repo>@<ref>:<relpath>:<first>-<last>'. The path part in backticks when quote()
+// asks for it.
 function display(hit, cwd) {
   const doc = hit.kind === 'git' ? gitDoc(hit) : docDisplay(hit.path, cwd);
   return `${doc}:${int(hit.start)}-${int(hit.end)}`;
@@ -59,4 +94,6 @@ function line(prefix, items, maxChars) {
   return body ? pre + body : null;
 }
 
-module.exports = { PREFIX_PROMPT, PREFIX_CHANGED, PREFIX_CUT, SEP, display, docDisplay, key, line };
+module.exports = {
+  PREFIX_PROMPT, PREFIX_CHANGED, PREFIX_CUT, SEP, UNSAFE, display, docDisplay, escape, quote, key, line,
+};

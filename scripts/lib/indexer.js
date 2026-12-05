@@ -39,6 +39,15 @@ const GIT_BATCH = 500;
 const RULE_PATHS_MAX = 1000;
 // meta key: the signature of the secret patterns the index was built with (secrets.signature).
 const SCAN_SIG = 'secrets_sig';
+// meta key: the sources whose docs still hold chunks scanned with older patterns, because they could not be read when
+// the patterns changed (a missing root, a failed git listing); a JSON list of source names. A pass re-reads all of a
+// listed source's docs once it can.
+const RESCAN = 'secrets_rescan';
+// meta key: '1' after chunks were deleted since the last purge. Their terms stay as bytes in the FTS segments until
+// the segments are merged (contentless_delete only marks them deleted), so a pass merges them (purgeDeleted).
+const FTS_DELETED = 'fts_deleted';
+// Docs removed per transaction by index --forget, with a heartbeat between them.
+const FORGET_BATCH = 500;
 
 const DOC_COLS = 'id, source, kind, path, repo, ref, relpath, size, mtime_ms, sha256, blob, n_chunks, dropped, dup_of, superseded';
 
@@ -79,6 +88,8 @@ const SQL = {
   staleCopies: `SELECT ${DOC_COLS} FROM doc WHERE dup_of = ? AND sha256 = ? ORDER BY id`,
   hasCopies: 'SELECT 1 AS x FROM doc WHERE dup_of = ? LIMIT 1',
   repoint: 'UPDATE doc SET dup_of = ? WHERE dup_of = ? AND sha256 = ?',
+  markDeleted: `INSERT INTO meta(key, value) VALUES ('${FTS_DELETED}', '1')
+    ON CONFLICT(key) DO UPDATE SET value = '1'`,
   addChanged: `INSERT INTO meta(key, value) VALUES ('chunks_changed', ?)
     ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + CAST(excluded.value AS INTEGER) AS TEXT)`,
 };
@@ -453,7 +464,8 @@ function readContent(ctx, entry) {
   }
   try {
     const st = fs.lstatSync(entry.abs);
-    if (!st.isFile()) return null;
+    // A file that got a second name (a hard link) since the walk is denied as the walk denies it (walk.hardLinked).
+    if (!st.isFile() || st.nlink > 1) return null;
     const buf = fs.readFileSync(entry.abs);
     return { buf, times: { mtimeMs: st.mtimeMs, toolSrc: 'mtime' }, stat: { size: st.size, mtimeMs: st.mtimeMs } };
   } catch (e) {
@@ -493,6 +505,7 @@ function dropChunks(ctx, docId) {
   if (n) {
     st.ftsDelDoc.run(docId);
     st.chunkDelDoc.run(docId);
+    st.markDeleted.run();
   }
   st.hitDelDoc.run(docId);
   return n;
@@ -516,7 +529,7 @@ function rangeHit(ctx, lines, spans, cache, c) {
   else {
     // The base64 body of a private key matches no pattern line by line: a chunk in its block is dropped too.
     const span = spans.find(([s, e]) => c.start <= e && c.end >= s);
-    if (span) found = { pattern: 'private-key', line: Math.max(c.start, span[0]) };
+    if (span) found = { pattern: span[2] || 'private-key', line: Math.max(c.start, span[0]) };
   }
   cache.set(key, found);
   return found;
@@ -623,6 +636,7 @@ function appendDoc(ctx, entry, row, buf, sha, times, fromLine) {
   if (res.ruleType !== 'log') return null;
   const { st } = ctx;
   const deleted = st.countChunksFrom.get(row.id, fromLine).n;
+  if (deleted) st.markDeleted.run();
   st.ftsDelFrom.run(row.id, fromLine);
   st.chunkDelFrom.run(row.id, fromLine);
   st.hitDelFrom.run(row.id, fromLine);
@@ -716,6 +730,12 @@ function appendFrom(ctx, entry, row, buf) {
 // Decided under the write lock on a fresh row: another writer (post-edit, a query-time refresh) may have changed or
 // removed the doc since it was read. The file is checked under the lock too: when it changed since it was read, it is
 // read again, so a writer that read it before another writer's newer edit never stores the older text last.
+// A forced entry is read and chunked again although it looks unchanged: its stored chunks were scanned with older
+// secret patterns (see RESCAN).
+function forced(ctx, entry) {
+  return !!(ctx.forceAll || (ctx.forceSources && ctx.forceSources.has(entry.sourceName)));
+}
+
 function applyContent(ctx, entry, content) {
   return inTx(ctx.db, () => {
     let c = content;
@@ -730,7 +750,7 @@ function applyContent(ctx, entry, content) {
     const sha = sha256(buf);
     const row = ctx.st.docByPath.get(entry.abs) || null;
     const same = row && row.source === entry.source && row.relpath === entry.rel;
-    if (same && row.sha256 === sha) {
+    if (same && row.sha256 === sha && !forced(ctx, entry)) {
       const mtime = Number.isFinite(times.mtimeMs) ? Math.round(times.mtimeMs) : null;
       ctx.st.touch.run(buf.length, mtime, entry.blob || null, row.id);
       return 'unchanged';
@@ -751,7 +771,7 @@ function removeByPath(ctx, p) {
 // Status: 'indexed' | 'appended' | 'copy' | 'unchanged' | 'removed' | 'skipped'. content: prefetched git blob.
 function processEntry(ctx, entry, content) {
   const row = ctx.st.docByPath.get(entry.abs);
-  if (row && isUnchanged(row, entry)) return 'unchanged';
+  if (row && isUnchanged(row, entry) && !forced(ctx, entry)) return 'unchanged';
   const c = content === undefined ? readContent(ctx, entry) : content;
   if (!c) return removeByPath(ctx, entry.abs) ? 'removed' : 'skipped';
   return applyContent(ctx, entry, c);
@@ -778,6 +798,9 @@ function indexPathIn(ctx, abs) {
   // A doc the passes keep beyond the depth bound is read again, as --full does, not removed.
   const kept = walk.resolveFile(depthLifted(ctx.cfg), row.path, ctx.deny);
   if (kept) return processEntry(ctx, kept);
+  // A doc under a source root that is missing (a drive that dropped out) is unseen, not gone: a pass keeps it, and so
+  // do the post-edit hook, the pending drain and a query-time refresh. A doc the deny rules now deny is removed.
+  if (walk.missingRoot(ctx.cfg, row.path) && !ctx.deny.check(row.path, path.basename(row.path), false)) return 'skipped';
   return removeByPath(ctx, row.path) ? 'removed' : 'skipped';
 }
 
@@ -811,6 +834,9 @@ function collect(cfg, deny, onError) {
   const partial = [];
   for (const src of cfg.sources || []) {
     heartbeat();
+    if (src.kind === 'file' && !lstatQuiet(path.dirname(src.path))) {
+      partial.push({ source: src.name, why: 'its folder is missing', root: src.path, file: true });
+    }
     if (src.kind === 'dir') {
       if (!lstatQuiet(src.root)) partial.push({ source: src.name, why: 'its root is missing', root: src.root });
       else if (bounded.has(src.name)) {
@@ -835,7 +861,7 @@ function collect(cfg, deny, onError) {
         return deny.check(path.join(doc.repo || '', rel), rel, false) ? null : { part };
       }
       if (doc.kind === 'git' || !config.isUnder(doc.path, part.root)) continue;
-      const rel = path.relative(part.root, doc.path).split(path.sep).join('/');
+      const rel = part.file ? path.basename(doc.path) : path.relative(part.root, doc.path).split(path.sep).join('/');
       if (deny.check(doc.path, rel, false)) return null;
       if (!part.bound) return { part };
       const entry = walk.resolveFile(unbounded, doc.path, deny);
@@ -891,7 +917,7 @@ function runGit(ctx, run, counts, onFile) {
   for (const e of run) {
     heartbeat();
     const row = ctx.st.docByPath.get(e.abs);
-    if (row && isUnchanged(row, e)) {
+    if (row && isUnchanged(row, e) && !forced(ctx, e)) {
       counts.unchanged++;
       if (onFile) onFile('unchanged', e);
     } else todo.push(e);
@@ -1038,21 +1064,102 @@ function scanOutdated(cfg, sig) {
   }
 }
 
+function rescanList(db) {
+  try {
+    const v = JSON.parse(store.getMeta(db, RESCAN) || '[]');
+    return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+// The sources whose docs still hold chunks scanned with older secret patterns ([] when none, or no index).
+function rescanPending(cfg) {
+  let db;
+  try {
+    db = store.openRead(store.dbPath(cfg));
+  } catch {
+    return [];
+  }
+  if (!db) return [];
+  try {
+    return store.hasSchema(db) ? rescanList(db) : [];
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+// Merges the FTS segments after chunks were deleted, so their terms leave the file and do not wait for a --full:
+// contentless_delete only marks a row deleted. secure_delete (store.js) zeroes the freed pages; settle() then refreshes
+// df and truncates the WAL, which holds the old pages too.
+function purgeDeleted(db, indexDir) {
+  if (store.getMeta(db, FTS_DELETED) !== '1') return false;
+  keepLock(indexDir);
+  store.tx(db, () => {
+    db.exec("INSERT INTO fts(fts) VALUES('optimize')");
+    store.setMeta(db, FTS_DELETED, '0');
+  });
+  heartbeat();
+  return true;
+}
+
+// The end of a pass: deleted FTS rows merged, then df refreshed when they were (so a term of a removed chunk, such as a
+// key a new pattern now drops, does not stay in df until it is due) or when it is due anyway, then the freed pages
+// returned (an index created with auto_vacuum=INCREMENTAL) and the WAL truncated. A reader keeps the WAL from being
+// truncated; the next purge does it.
+function settle(db, indexDir, dfForce) {
+  const purged = purgeDeleted(db, indexDir);
+  const dfRefreshed = !!dfForce || purged || dfDue(db);
+  // One long SQLite step on a large index: a heartbeat on each side.
+  keepLock(indexDir);
+  if (dfRefreshed) store.refreshDf(db);
+  heartbeat();
+  if (purged) {
+    try {
+      db.exec('PRAGMA incremental_vacuum');
+    } catch { /* busy: the free pages are reused by later writes */ }
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch { /* a busy reader: the pages are overwritten later */ }
+  }
+  return { purged, dfRefreshed };
+}
+
 // sig: stored when the index is known to match it (it was current, or empty); null leaves the stored one alone.
-function changedPass(cfg, opts, say, sig) {
+// rescan: the stored chunks were scanned with other patterns and a rebuild was refused (a source could not be read):
+// every doc that can be read is read and chunked again in place, the sources that cannot are listed in RESCAN, and
+// each listed source is read again in full by the first pass that can read it.
+function changedPass(cfg, opts, say, sig, rescan) {
   const db = store.openWrite(store.dbPath(cfg));
   try {
     const ctx = makeCtx(db, cfg, { say });
     const pending = drainPending(ctx);
-    const run = indexEntries(ctx, opts, true);
-    const dfRefreshed = dfDue(db);
-    // One long SQLite step on a large index: a heartbeat on each side.
-    keepLock(cfg.indexDir);
-    if (dfRefreshed) store.refreshDf(db);
-    heartbeat();
+    const listed = rescan ? [] : rescanList(db);
+    const limited = Number.isInteger(opts.limitFiles) && opts.limitFiles > 0;
+    let walked = null;
+    let kept = null;
+    if (rescan || listed.length) {
+      if (rescan) ctx.forceAll = true;
+      else ctx.forceSources = new Set(listed);
+      walked = collect(cfg, ctx.deny, (where, e) => noteError(ctx, where, e));
+      // Docs of a bounded source that the walk did not reach are read again too (unseenKept), so they are scanned.
+      kept = unseenKept(cfg, walked);
+    }
+    const run = indexEntries(ctx, opts, true, walked, kept ? kept.extra : null);
+    if (kept && !limited) {
+      const left = rescan ? [...kept.lost.keys()] : listed.filter((name) => kept.lost.has(name));
+      store.setMeta(db, RESCAN, JSON.stringify(left));
+      if (rescan && left.length) {
+        say(`xcue index: rescanned the docs that could be read; ${left.join(', ')} could not be read and will be `
+          + 'rescanned when they can');
+      }
+    }
+    const { purged, dfRefreshed } = settle(db, cfg.indexDir, false);
     writePassMeta(db, run.passStats);
     if (sig) store.setMeta(db, SCAN_SIG, sig);
-    return result(ctx, run, { pending, dfRefreshed, swapped: false });
+    return result(ctx, run, { pending, dfRefreshed, swapped: false, purged });
   } finally {
     db.close();
   }
@@ -1141,16 +1248,14 @@ function fullPass(cfg, opts, say, sig) {
       }
       res = emptyResult({
         errors: ctx.errors, denied: walked.stats.denied, bounds: walked.stats.bounds, pending: 0, dfRefreshed: false,
-        swapped: false, refused: 'incomplete-walk',
+        swapped: false, refused: 'incomplete-walk', lost: [...kept.lost.keys()],
       });
     } else {
       const run = indexEntries(ctx, opts, false, walked, kept.extra);
-      // One long SQLite step on a large index: a heartbeat on each side.
-      keepLock(cfg.indexDir);
-      store.refreshDf(db);
-      heartbeat();
+      settle(db, cfg.indexDir, true);
       writePassMeta(db, run.passStats);
       store.setMeta(db, SCAN_SIG, sig);
+      store.setMeta(db, RESCAN, '[]');
       store.setMeta(db, 'built_at', nowIso());
       res = result(ctx, run, { pending: 0, dfRefreshed: true });
     }
@@ -1251,10 +1356,14 @@ function runPass(cfg, opts = {}) {
       res = fullPass(cfg, opts, say, sig);
       res.rebuilt = 'secret-patterns';
       if (res.refused) {
-        // The walk could not see some docs (a source offline): keep the old index current; the next pass tries the
-        // rebuild again.
-        const changed = changedPass(cfg, opts, say, null);
-        res = { ...changed, errors: [...res.errors, ...changed.errors], rebuilt: 'secret-patterns', refused: res.refused };
+        // The walk could not see some docs (a source offline), and a rebuild would drop them. Every doc that can be
+        // read is read and scanned again in place instead, so no source that is present keeps a chunk the new patterns
+        // catch; the docs that cannot be read are rescanned by the first pass that can read their source.
+        const changed = changedPass(cfg, opts, say, sig, true);
+        res = {
+          ...changed, errors: [...res.errors, ...changed.errors], rebuilt: 'secret-patterns', refused: res.refused,
+          rescanned: true, lost: res.lost,
+        };
       }
     } else {
       res = opts.full ? fullPass(cfg, opts, say, sig) : changedPass(cfg, opts, say, outdated ? null : sig);
@@ -1267,6 +1376,49 @@ function runPass(cfg, opts = {}) {
     return res;
   } catch (e) {
     // A background pass prints nowhere (its stdio is ignored): a pass that fails as a whole leaves a line in xcue.log.
+    log.error(cfg.xcueHome, 'index', e);
+    throw e;
+  } finally {
+    releaseLock(indexDir);
+  }
+}
+
+// xcue index --forget <name>: every doc of one source leaves the index, its chunks merged out of the FTS file and df
+// refreshed. For a source whose folder is gone for good: a pass keeps the docs of a missing root (walk.missingRoot) and
+// --full refuses to drop them. The docs are those stored under that source name (a configured source, or one no longer
+// in the config) and, for a configured source, those under its root, file or repo and ref (a sourceByName map may have
+// stored them under another name). Copies are removed first, so a removed original is not re-read for a copy of the
+// same source. Returns {removed, configured, purged, ms}, or {skipped: 'locked' | 'no-index'}.
+function forgetSource(cfg, name, opts = {}) {
+  const t0 = Date.now();
+  const indexDir = cfg.indexDir;
+  const file = store.dbPath(cfg);
+  if (!fs.existsSync(file)) return { skipped: 'no-index' };
+  if (!acquireLock(indexDir)) return { skipped: 'locked' };
+  try {
+    const db = store.openWrite(file);
+    try {
+      const ctx = makeCtx(db, cfg, { say: opts.say });
+      const src = (cfg.sources || []).find((s) => s.name === name) || null;
+      const rows = db.prepare('SELECT id, source, kind, path, repo, ref, dup_of FROM doc').all();
+      const ids = rows.filter((r) => r.source === name || walk.sourceHolds(src, r))
+        .sort((a, b) => (a.dup_of === null) - (b.dup_of === null) || a.id - b.id)
+        .map((r) => r.id);
+      let removed = 0;
+      for (let i = 0; i < ids.length; i += FORGET_BATCH) {
+        keepLock(indexDir);
+        inTx(db, () => {
+          for (const id of ids.slice(i, i + FORGET_BATCH)) if (removeDocIn(ctx, id)) removed++;
+        });
+      }
+      const listed = rescanList(db);
+      if (listed.includes(name)) store.setMeta(db, RESCAN, JSON.stringify(listed.filter((n) => n !== name)));
+      const { purged } = settle(db, indexDir, false);
+      return { removed, configured: !!src, purged, errors: ctx.errors, ms: Date.now() - t0 };
+    } finally {
+      db.close();
+    }
+  } catch (e) {
     log.error(cfg.xcueHome, 'index', e);
     throw e;
   } finally {
@@ -1331,6 +1483,6 @@ function reindexOrPend(cfg, abs, opts = {}) {
 }
 
 module.exports = {
-  runPass, listPass, indexPath, reindexOrPend, removeDoc, acquireLock, releaseLock, lockHeld, lockInfo, lastPassMs,
-  building, evalSets, addEvalSet, pendingPath, scanSignature, scanOutdated, LOCK_STALE_MS,
+  runPass, listPass, forgetSource, indexPath, reindexOrPend, removeDoc, acquireLock, releaseLock, lockHeld, lockInfo, lastPassMs,
+  building, evalSets, addEvalSet, pendingPath, scanSignature, scanOutdated, rescanPending, LOCK_STALE_MS,
 };
