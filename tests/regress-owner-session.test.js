@@ -19,7 +19,7 @@ const indexer = require('../scripts/lib/indexer');
 const seen = require('../scripts/lib/seen');
 const transcript = require('../scripts/lib/transcript');
 const evalLib = require('../scripts/lib/eval');
-const { requireOption, rmTree, native } = require('./portable');
+const { requireOption, rmTree, native, steadySummary } = require('./portable');
 
 delete process.env.XCUE_DRY;
 delete process.env.XCUE;
@@ -601,7 +601,7 @@ test('doctor: another Claude Code version is an info line, never a warning; XCUE
       PATH: `${bin}${path.delimiter}${process.env.PATH}`, FAKE_CLAUDE_VERSION: version, XCUE_DOCTOR_CLAUDE: 'on', ...extra,
     });
     const lines = r.out.split('\n');
-    return { ...r, cut: lines.find((l) => l.includes('skill cut:')), summary: lines.filter(Boolean).at(-1) };
+    return { ...r, cut: lines.find((l) => l.includes('skill cut:')), summary: steadySummary(r.out) };
   };
   const same = doctor('2.1.335');
   assert.match(same.cut, /^ok {4}skill cut: .*; installed 2\.1\.335$/);

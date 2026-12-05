@@ -112,6 +112,19 @@ function rx(s) {
 const TIME_FACTOR = Number(process.env.XCUE_TIME_FACTOR) || (process.env.CI ? 4 : 1);
 const limit = (ms) => ms * TIME_FACTOR;
 
+// doctor's summary line, less the hook-latency warning. doctor times three runs of the prompt hook and warns at a
+// median of 100 ms or more, which on a busy machine (a CI runner beside the rest of the suite) comes and goes
+// between two runs of the same code. Tests that compare two summaries compare this.
+function steadySummary(out) {
+  const text = String(out);
+  const last = text.trim().split('\n').at(-1) || '';
+  const m = /^(\d+) problems, (\d+) warnings$/.exec(last);
+  if (!m) return last;
+  const slow = /^warn {2}hook latency, /m.test(text) ? 1 : 0;
+  return `${m[1]} problems, ${Number(m[2]) - slow} warnings`;
+}
+
 module.exports = {
-  TIME_FACTOR, limit, requireOption, rmTree, linkDir, tryLinkFile, linkFile, NO_FILE_LINKS, caseFolds, killedHard, native, rx,
+  TIME_FACTOR, limit, steadySummary,
+  requireOption, rmTree, linkDir, tryLinkFile, linkFile, NO_FILE_LINKS, caseFolds, killedHard, native, rx,
 };
