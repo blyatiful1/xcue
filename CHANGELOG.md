@@ -18,6 +18,8 @@ Docs, tests and repository. The one change to the code is the Node.js version `d
 - The suite passes where the temp folder is reached through a link or a short name (macOS, where `/var` is a link;
   a Windows `TEMP` in 8.3 form): `tests/portable.js` sets the temp folder to its real spelling when it loads. Ten
   tests failed there before, on fixture paths only.
+- The log-append test pins the journal's modified time. It compared the dates of an append with those of a full
+  build, and failed when its run crossed a minute, since an undated head is dated by the file's modified time.
 
 ## 0.1.3 (2026-12-03)
 

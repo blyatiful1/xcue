@@ -282,6 +282,12 @@ const JOURNAL = [
 test('log appends redo only the tail; earlier chunk ids stay', (t) => {
   const e = setup(t, { records: [{ type: 'log', match: 'JOURNAL.md', atRoot: true }] });
   const j = e.write('JOURNAL.md', JOURNAL);
+  // The head has no date in its text, so it is dated by the file's modified time, to the minute. An append keeps the
+  // head's row, and with it the date of the pass that wrote it, while a full build dates it by the file as it is then.
+  // The modified time is pinned, so both see the same minute whenever the test runs: without that the comparison
+  // with a full build below failed when the run crossed a minute.
+  const stamp = new Date(2026, 0, 5, 10, 0, 30);
+  fs.utimesSync(j, stamp, stamp);
   // Indexed after the journal, so a rewrite of the journal could not reuse its chunk ids.
   e.write('z.md', 'another file\n');
   e.pass();
@@ -290,6 +296,7 @@ test('log appends redo only the tail; earlier chunk ids stay', (t) => {
   assert.deepEqual(before.map((c) => [c.line_start, c.line_end]), [[1, 3], [5, 6], [8, 8]]);
 
   fs.appendFileSync(j, '4 Dec 2025 12:00: third entry about cherries\n');
+  fs.utimesSync(j, stamp, stamp);
   const r = e.pass();
   assert.equal(r.appended, 1);
   assert.equal(r.indexed, 1);
