@@ -12,6 +12,7 @@ const { execFileSync, spawnSync } = require('child_process');
 const config = require('../scripts/lib/config');
 const store = require('../scripts/lib/store');
 const indexer = require('../scripts/lib/indexer');
+const secrets = require('../scripts/lib/secrets');
 
 delete process.env.XCUE_DRY;
 
@@ -356,6 +357,33 @@ test('secret scan drops the chunk and records where, never the value', (t) => {
   const bytes = ['', '-wal'].map((s) => { try { return fs.readFileSync(e.dbFile + s).toString('latin1'); } catch { return ''; } }).join('');
   assert.ok(!bytes.includes(token));
   assert.ok(!bytes.includes('A1b2C3d4E5f6'));
+});
+
+// A piece of a long table repeats the header, which its line range does not hold: the range scan alone would miss it.
+test('a key in a table header drops every piece that repeats the header', (t) => {
+  const e = setup(t);
+  const token = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';
+  const rows = Array.from({ length: 120 }, (_, i) => `| row${i} walrus | ${'lorem ipsum '.repeat(4)}|`);
+  e.write('T.md', ['# Table', '', `| name | ${token} |`, '| --- | --- |', ...rows, '', '## After', '', 'plain narwhal', ''].join('\n'));
+  const r = e.pass();
+  assert.ok(r.secretHits > 1, String(r.secretHits));
+  assert.deepEqual(e.match('walrus'), []);
+  assert.deepEqual(e.match('narwhal'), [e.file('T.md')]);
+});
+
+// Chunks that are their line range word for word were scanned twice, and a heading once per chunk under it.
+test('a chunk equal to its line range is scanned once, a shared heading once per doc', (t) => {
+  const e = setup(t);
+  const para = (w) => `${w} ${'lorem ipsum dolor '.repeat(60)}`.trim();
+  e.write('N.md', ['# Shared heading', '', para('walrus'), '', para('narwhal'), '', para('beluga'), ''].join('\n'));
+  const seen = [];
+  const scan = secrets.scan;
+  t.after(() => { secrets.scan = scan; });
+  secrets.scan = (text, patterns) => { seen.push(text); return scan(text, patterns); };
+  e.pass();
+  assert.ok(e.doc('N.md').n_chunks > 1);
+  for (const w of ['walrus', 'narwhal', 'beluga']) assert.equal(seen.filter((s) => s.includes(w)).length, 1, w);
+  assert.equal(seen.filter((s) => s === 'Shared heading').length, 1);
 });
 
 test('e-mail masking applies to title, heading and text terms; the stored path stays real', (t) => {

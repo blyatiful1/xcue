@@ -2,7 +2,17 @@
 
 ## Unreleased
 
-Docs, tests and repository. The one change to the code is the Node.js version `doctor` asks for.
+Speed, one fix to `init`, docs, tests and repository. What is indexed, denied and pointed at does not change.
+
+- `xcue init` writes `<XCUE_HOME>/index` as `indexDir` when `XCUE_HOME` is set to another folder than `~/.xcue`. It
+  wrote `~/.xcue/index` whatever `XCUE_HOME` was, so two homes shared one index, and deleting `XCUE_HOME` left the
+  index behind. Existing configs keep their `indexDir`, and a config without one still uses `~/.xcue/index`.
+- Hook runs are 1 to 4 ms shorter (measured on Linux): the Unicode regexes that find unsafe characters in a path are built only
+  for a path that is not plain ASCII.
+- The prompt hook drops candidates without a rare word before it reads their chunk and doc rows, not after.
+- Indexing takes about 9% less CPU: a chunk that is its line range word for word is scanned for secrets once, not twice, and a
+  heading once per doc, not once per chunk under it.
+- The timing tests of the secret patterns decode each 1 MB input once, not once per pattern.
 
 - The minimum Node.js is 22.16, not 22.13. Node 22.13 to 22.15 ship `node:sqlite` without FTS5, so every index and
   search failed there with `no such module: fts5`; the first run of the suite on 22.13.0 showed it. `doctor`,

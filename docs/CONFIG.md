@@ -28,7 +28,7 @@ takes its default (a source or list entry with a bad path is dropped).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `indexDir` | `~/.xcue/index` | folder of `xcue.db`, the lock, the pending file and the per-session state. Not Claude Code's config folder (`~/.claude`, or `$CLAUDE_CONFIG_DIR`) or a folder in it: that is a config error, and `<XCUE_HOME>/index` is used (`~/.xcue/index` when `XCUE_HOME` is inside that folder too; the error names the folder used) |
+| `indexDir` | `~/.xcue/index` | folder of `xcue.db`, the lock, the pending file and the per-session state. `xcue init` writes `<XCUE_HOME>/index` here when `XCUE_HOME` is set elsewhere; a config without the key uses `~/.xcue/index` whatever `XCUE_HOME` is. Not Claude Code's config folder (`~/.claude`, or `$CLAUDE_CONFIG_DIR`) or a folder in it: that is a config error, and `<XCUE_HOME>/index` is used (`~/.xcue/index` when `XCUE_HOME` is inside that folder too; the error names the folder used) |
 | `scopes` | `[]` | the hook runs only when the session's cwd is under one of these folders |
 | `sources` | `[]` | what is indexed ([Sources](#sources)) |
 | `include` | `["*.md"]` | file globs for dir and git sources without their own `include` |

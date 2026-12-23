@@ -222,3 +222,29 @@ test('writeTemplate creates a missing XCUE_HOME', () => {
   assert.equal(config.writeTemplate(false).written, true);
   assert.ok(fs.existsSync(path.join(home, 'new', 'place', 'config.json')));
 });
+
+// The template named ~/.xcue/index whatever XCUE_HOME was, so the index stayed behind when XCUE_HOME was deleted.
+test('writeTemplate puts the index under an XCUE_HOME of its own', () => {
+  const own = path.join(home, 'new', 'place');
+  process.env.XCUE_HOME = own;
+  config.writeTemplate(false);
+  const cfg = config.load();
+  assert.equal(cfg.indexDir, path.join(own, 'index'));
+  assert.deepEqual(cfg.errors, []);
+  // A config that names no indexDir keeps the default, so an existing setup keeps its index.
+  assert.equal(config.normalize({}, own).indexDir, path.join(home, '.xcue', 'index'));
+});
+
+test('writeTemplate keeps the index out of an XCUE_HOME inside the Claude Code config folder', () => {
+  const claude = process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CLAUDE_CONFIG_DIR;
+  try {
+    process.env.XCUE_HOME = path.join(home, '.claude', 'xcue');
+    config.writeTemplate(false);
+    const cfg = config.load();
+    assert.equal(cfg.indexDir, path.join(home, '.xcue', 'index'));
+    assert.deepEqual(cfg.errors, []);
+  } finally {
+    if (claude !== undefined) process.env.CLAUDE_CONFIG_DIR = claude;
+  }
+});

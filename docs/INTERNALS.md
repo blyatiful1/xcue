@@ -81,7 +81,8 @@ paths; `denied` rules are those of deny.js plus `always` and `symlink`).
   `normalize(raw, home)`, `xcueHome()`, `configPath()`, `homeDir()`, `expandHome(p)`, `resolvePath(p)` (a drive-letter
   or `\\server` path resolves with `path.win32` on every platform), `isUnder(child, parent)` (case-insensitive on win32;
   only a `..` segment leads out, so `..plan.md` is inside), `inScope(cfg, cwd)`,
-  `writeTemplate(force) → {file, written}`, `DEFAULTS`, `TEMPLATE`. A loaded cfg has: `xcueHome`, `indexDir` (absolute),
+  `writeTemplate(force) → {file, written}` (`TEMPLATE`, with `indexDir` under an `XCUE_HOME` set elsewhere, unless that
+  is inside Claude Code's config folder), `DEFAULTS`, `TEMPLATE`. A loaded cfg has: `xcueHome`, `indexDir` (absolute),
   `scopes` (absolute), `sources`, `include`, `chunk {chars, overlap, minChars}`, `deny` (`allow` resolved, `prefixes`
   `~`-expanded), `secrets.extra`, `mask`, `records`, `dates.fromBody`, `limits {maxFilesPerSource, maxDepth}`,
   `hook {...}`, `compact {...}`, `errors: []` and `warnings: []` (strings; doctor prints errors as FAIL, warnings as
@@ -487,7 +488,7 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
 - Indexing one doc: the bytes are decoded with `chunk.decodeText` (UTF-16LE BOM, else UTF-8; BOM dropped), as Read
   decodes them; hashes and sizes stay on the raw bytes. Title = `<source>/<rel>`; for each chunk from
   `records.chunkDoc`: scan the title, the heading, the chunk's line range in the file (each distinct range once, as
-  `xcue verify` reads it back) and then the chunk text (text from outside the range, such as a repeated table header)
+  `xcue verify` reads it back) and then the chunk text (text from outside the range, such as a repeated table header; skipped when the text is the range word for word)
   with the secret patterns (raw, before masking); a chunk that overlaps a private-key block (`secrets.keySpans`) counts
   as a hit too (pattern `private-key`). A hit drops the chunk and inserts `secret_hit(doc, line, pattern, found_at)`
   (never the value; `line` is the file line of the hit, the block start for a key block, else the chunk's first line);
@@ -513,8 +514,8 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
   find mode with filters), joined to chunk and doc, sorted superseded last, score rounded to 6 decimals, `tool_date`
   newest first (missing last), FTS order; best chunk per doc (copies have no chunks, so they fold into their original).
   Filters: `since` (chunk date), `pathPart` (case-insensitive, either separator: `sub/plan` matches a Windows path
-  `...\sub\PLAN.md` and a git path `repo@ref:sub/plan.md`), `source`. Hook mode keeps only hits holding a rare form (a
-  second MATCH over the candidates' rowid range, `rowid BETWEEN min AND max`, intersected with the candidates in JS: one
+  `...\sub\PLAN.md` and a git path `repo@ref:sub/plan.md`), `source`. Hook mode keeps only hits holding a rare form (before
+  their chunk and doc rows are read: a second MATCH over the candidates' rowid range, `rowid BETWEEN min AND max`, intersected with the candidates in JS: one
   range scan of the posting lists the first MATCH read, where a rowid list would run the MATCH once per candidate;
   skipped when every selected form is rare) and returns up to 50 docs; find mode slices to `opts.k` when given.
   `exactId` is set by the same second MATCH over the selected id forms (`isIdForm`). Typo fallback (§6.6) when
@@ -556,7 +557,7 @@ starting with `-` is refused. `find`'s git read (query.js) uses the same env and
 ## pointer.js, eval.js (§2.1, §10)
 
 - `pointer.display(hit, cwd) → 'path:first-last'` (relative to `cwd` when under it, else absolute; git:
-  `<absolute repo>@<ref>:<relpath>:<first>-<last>`; the path part through `pointer.quote`: a character in `UNSAFE`
+  `<absolute repo>@<ref>:<relpath>:<first>-<last>`; the path part through `pointer.quote`: a character `hasUnsafe` finds
   (the general categories Cc, Cf, Zl, Zp, Co, Cs and Cn: controls, DEL, line and paragraph separators, format
   characters such as bidi controls, zero-width characters, ZWJ and ZWNJ, U+00AD, U+180E and the tag characters
   U+E0000 to U+E007F, private-use, surrogate and unassigned code points; plus the Hangul fillers U+115F, U+1160,

@@ -300,11 +300,11 @@ test('item 4: weak URL passwords and a Telegram token in its API URL are caught'
 test('item 5: U+034F, U+17B4, U+17B5, U+180B to U+180D and U+180F are unsafe and escaped', () => {
   for (const c of ['͏', '឴', '឵', '᠋', '᠌', '᠍', '᠏']) {
     const n = 'no' + c + 'tes.md';
-    assert.ok(pointer.UNSAFE.test(n), c.codePointAt(0).toString(16));
+    assert.ok(pointer.hasUnsafe(n), c.codePointAt(0).toString(16));
     assert.equal(pointer.escape(n), 'no\\u' + c.codePointAt(0).toString(16).padStart(4, '0') + 'tes.md');
     assert.equal(deny.makeDeny({}).check('/x/' + n, n, false), 'unsafeName');
   }
-  assert.equal(pointer.UNSAFE.test('Grüße é 日本 ñ'), false);
+  assert.equal(pointer.hasUnsafe('Grüße é 日本 ñ'), false);
 });
 
 // ---- item 2: index --forget ----
