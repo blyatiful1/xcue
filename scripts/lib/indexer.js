@@ -517,9 +517,9 @@ function newlinesBefore(text, index) {
   return n;
 }
 
-// The secret in a chunk's line range of the file, as xcue verify reads it back: {pattern, line} or null. Pieces of one
-// long line share their range, so each range is scanned once.
-function rangeHit(ctx, lines, spans, cache, c) {
+// The text of a chunk's line range of the file, as xcue verify reads it back, and the secret in it: {seg, found}, found
+// {pattern, line} or null. Pieces of one long line share their range, so each range is scanned once.
+function scanRange(ctx, lines, spans, cache, c) {
   const key = c.start + ':' + c.end;
   if (cache.has(key)) return cache.get(key);
   let found = null;
@@ -531,8 +531,9 @@ function rangeHit(ctx, lines, spans, cache, c) {
     const span = spans.find(([s, e]) => c.start <= e && c.end >= s);
     if (span) found = { pattern: span[2] || 'private-key', line: Math.max(c.start, span[0]) };
   }
-  cache.set(key, found);
-  return found;
+  const r = { seg, found };
+  cache.set(key, r);
+  return r;
 }
 
 // Secret scan on the raw title, heading, text and line range; a hit drops the chunk and records where, never the
@@ -545,21 +546,29 @@ function insertChunks(ctx, docId, entry, chunks, lines) {
   const foundAt = nowIso();
   const spans = secrets.keySpans(lines);
   const cache = new Map();
+  // The chunks of one section share their heading.
+  const headings = new Map();
+  const headingHit = (h) => {
+    if (!headings.has(h)) headings.set(h, secrets.scan(h, patterns));
+    return headings.get(h);
+  };
   let inserted = 0;
   let dropped = 0;
   for (const c of chunks) {
     const heading = c.heading || '';
     let line = c.start;
-    let hit = titleHit || secrets.scan(heading, patterns);
+    let hit = titleHit || headingHit(heading);
     if (!hit) {
-      const r = rangeHit(ctx, lines, spans, cache, c);
-      if (r) {
-        hit = r;
-        line = r.line;
+      const { seg, found } = scanRange(ctx, lines, spans, cache, c);
+      if (found) {
+        hit = found;
+        line = found.line;
+      } else if (c.text !== seg) {
+        // Text from outside the range, such as a table header repeated in each piece of a long table, or a piece of a
+        // line. Most chunks are their range word for word, which was just scanned.
+        hit = secrets.scan(c.text, patterns);
       }
     }
-    // Text from outside the range, such as a table header repeated in each piece of a long table.
-    if (!hit) hit = secrets.scan(c.text, patterns);
     if (hit) {
       st.insHit.run(docId, line, hit.pattern, foundAt);
       dropped++;

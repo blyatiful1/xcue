@@ -109,3 +109,19 @@ test('prefixes', () => {
   assert.equal(pointer.PREFIX_CHANGED, 'xcue changed since you read them: ');
   assert.equal(pointer.PREFIX_CUT, 'xcue cut from your copy: ');
 });
+
+// Printable ASCII takes a path of its own that builds no Unicode regex; it must agree with the rules for the rest.
+test('unsafe and quoted characters: every ASCII character, and some beyond', () => {
+  for (let c = 0; c < 128; c++) {
+    const ch = String.fromCharCode(c);
+    const name = `a${ch}b`;
+    const control = c < 32 || c === 127;
+    assert.equal(pointer.hasUnsafe(name), control, String(c));
+    assert.equal(pointer.escape(name), control ? `a\\u${c.toString(16).padStart(4, '0')}b` : name, String(c));
+    assert.equal(pointer.quote(name) === name, /[A-Za-z0-9._/\\:@~+,=#%()[\]{}-]/.test(ch), String(c));
+  }
+  assert.equal(pointer.quote('Grüße.md'), 'Grüße.md');
+  assert.equal(pointer.quote('Grüße b.md'), '`Grüße b.md`');
+  // Twice: the regex holds no position between calls.
+  for (let i = 0; i < 2; i++) assert.equal(pointer.hasUnsafe('a\u200bb'), true);
+});

@@ -321,11 +321,20 @@ function inScope(cfg, cwd) {
   return cfg.scopes.some((s) => isUnder(cwd, s));
 }
 
+// The template's indexDir. With XCUE_HOME set elsewhere the index goes under it, so two homes do not share one index and
+// deleting XCUE_HOME removes the index too. Not when XCUE_HOME is inside Claude Code's config folder, where an index is
+// a config error. The default for a config that names no indexDir stays ~/.xcue/index: changing it would leave the
+// index of an existing setup behind.
+function templateIndexDir() {
+  const own = path.join(xcueHome(), 'index');
+  return own === resolvePath(TEMPLATE.indexDir) || insideClaudeConfig(own) ? TEMPLATE.indexDir : own;
+}
+
 function writeTemplate(force) {
   const file = configPath();
   if (fs.existsSync(file) && !force) return { file, written: false };
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(TEMPLATE, null, 2) + '\n');
+  fs.writeFileSync(file, JSON.stringify({ ...TEMPLATE, indexDir: templateIndexDir() }, null, 2) + '\n');
   return { file, written: true };
 }
 

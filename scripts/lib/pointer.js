@@ -22,26 +22,37 @@ function int(n) {
 // so a name with an emoji sequence or Persian text is denied as well; doctor counts it. 0.1.4: every
 // Default_Ignorable_Code_Point too, which adds the invisible marks no category above holds (U+034F, U+17B4, U+17B5,
 // U+180B to U+180D, U+180F).
-const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cs}\p{Cn}\p{Default_Ignorable_Code_Point}\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
-const UNSAFE_G = new RegExp(UNSAFE.source, 'gu');
+//
+// The Unicode classes take a few milliseconds to build, on every hook run, and nearly every path is printable ASCII, which holds
+// none of these characters. So the regexes are made inside functions, and only for text that is not.
+const ASCII = /^[\x20-\x7e]*$/;
+const unsafeChars = () => /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cs}\p{Cn}\p{Default_Ignorable_Code_Point}\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu;
+
+function hasUnsafe(text) {
+  return !ASCII.test(text) && unsafeChars().test(text);
+}
+
 // A path made of these alone shows bare; any other character (a space, a quote, a backtick, $, ;, the separator ·)
 // puts it in backticks, so the reader sees where it ends and a file name cannot pass for more pointers or for text.
-const SAFE = /^[\p{L}\p{M}\p{N}._/\\:@~+,=#%()[\]{}-]*$/u;
+const SAFE_ASCII = /^[A-Za-z0-9._/\\:@~+,=#%()[\]{}-]*$/;
+const isSafe = (s) => (ASCII.test(s) ? SAFE_ASCII.test(s) : /^[\p{L}\p{M}\p{N}._/\\:@~+,=#%()[\]{}-]*$/u.test(s));
 
-// Text with every UNSAFE character written as \uXXXX (\u{XXXXX} above U+FFFF), for any output a model may read:
+// Text with every unsafe character written as \uXXXX (\u{XXXXX} above U+FFFF), for any output a model may read:
 // find's heading and snippet, index --list.
 function escape(text) {
-  return String(text).replace(UNSAFE_G, (c) => {
+  const s = String(text);
+  if (ASCII.test(s)) return s;
+  return s.replace(unsafeChars(), (c) => {
     const cp = c.codePointAt(0);
     return cp > 0xffff ? `\\u{${cp.toString(16)}}` : '\\u' + cp.toString(16).padStart(4, '0');
   });
 }
 
 // The path as a pointer shows it: unsafe characters escaped, and in a Markdown code span (backticks, more than any
-// run of backticks inside) when it holds anything but SAFE characters.
+// run of backticks inside) when it holds anything but safe characters.
 function quote(doc) {
   const s = escape(doc);
-  if (s === doc && SAFE.test(s)) return s;
+  if (s === doc && isSafe(s)) return s;
   const runs = s.match(/`+/g);
   const fence = '`'.repeat(runs ? Math.max(...runs.map((r) => r.length)) + 1 : 1);
   const pad = s.startsWith('`') || s.endsWith('`') ? ' ' : '';
@@ -97,5 +108,5 @@ function line(prefix, items, maxChars) {
 }
 
 module.exports = {
-  PREFIX_PROMPT, PREFIX_CHANGED, PREFIX_CUT, SEP, UNSAFE, display, docDisplay, escape, quote, key, line,
+  PREFIX_PROMPT, PREFIX_CHANGED, PREFIX_CUT, SEP, hasUnsafe, display, docDisplay, escape, quote, key, line,
 };

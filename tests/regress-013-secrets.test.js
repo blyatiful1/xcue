@@ -530,8 +530,7 @@ function adversarial() {
 
 // The time one pattern takes on every text a scan reads (the text and its decoded copies, made beforehand): the
 // pattern's own cost, without the decoding, which 'the second scan' timing covers.
-function patternMs(text, p, runs = 3) {
-  const texts = secrets.variants(text);
+function patternMs(texts, p, runs = 3) {
   const [, re, check] = p;
   return bestMs(() => {
     for (const v of texts) {
@@ -555,8 +554,9 @@ test('every new or changed pattern runs within 50 ms on 1 MB adversarial inputs'
   assert.equal(patterns.length, NEW.length + CHANGED.length);
   for (const [label, text] of Object.entries(adversarial())) {
     assert.ok(text.length >= MB - 16, label);
+    const texts = secrets.variants(text);
     for (const p of patterns) {
-      const ms = patternMs(text, p);
+      const ms = patternMs(texts, p);
       assert.ok(ms < limit(50), `${p[0]} on ${label}: ${ms.toFixed(1)} ms`);
     }
   }

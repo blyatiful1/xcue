@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { UNSAFE } = require('./pointer');
+const { hasUnsafe } = require('./pointer');
 
 // Key stores and credential files by their usual names: SSH keys, KeePass, PKCS#12, PuTTY and Java key stores, and the
 // netrc, PostgreSQL, PyPI and Cloudflare Workers (.dev.vars) credential files.
@@ -406,7 +406,7 @@ function makeDeny(cfg, opts = {}) {
   function check(abs, rel, isDir) {
     // A name with a control, bidi or zero-width character could reach the session as more than a path (a newline in a
     // git tree name ends the pointer line), so it is never indexed.
-    if (UNSAFE.test(rel) || UNSAFE.test(abs)) return 'unsafeName';
+    if (hasUnsafe(rel) || hasUnsafe(abs)) return 'unsafeName';
     const absN = normPath(abs);
     if (alwaysOf(absN, isDir)) return 'always';
     const relSegs = rel ? segs(rel) : [];

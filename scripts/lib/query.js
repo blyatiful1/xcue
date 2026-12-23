@@ -176,15 +176,15 @@ function passesFilters(c, opts) {
   return true;
 }
 
-// The candidates' chunk ids that match query.
-function withinIds(s, query, cands) {
+// Those of the chunk ids (a non-empty list) that match query.
+function withinIds(s, query, chunkIds) {
   let lo = Infinity;
   let hi = -Infinity;
-  for (const c of cands) {
-    if (c.chunkId < lo) lo = c.chunkId;
-    if (c.chunkId > hi) hi = c.chunkId;
+  for (const id of chunkIds) {
+    if (id < lo) lo = id;
+    if (id > hi) hi = id;
   }
-  const want = new Set(cands.map((c) => c.chunkId));
+  const want = new Set(chunkIds);
   const out = new Set();
   for (const r of s.within.all(query, lo, hi)) {
     const id = Number(r.rowid);
@@ -328,23 +328,24 @@ function search(db, cfg, text, opts = {}) {
   const filtered = !!(opts.since || opts.pathPart || opts.source);
   let cands = [];
   try {
-    const rows = s.fts.all(query, mode === 'find' && filtered ? FTS_LIMIT_FILTERED : FTS_LIMIT);
+    let rows = s.fts.all(query, mode === 'find' && filtered ? FTS_LIMIT_FILTERED : FTS_LIMIT);
+    // Before the chunk and doc rows are read, since most candidates usually go here. When every selected form is rare,
+    // each hit already holds one and the second MATCH is not needed; with a rare pair the query itself keeps only the
+    // chunks holding both words.
+    if (mode === 'hook' && !opts.exact && rows.length && !res.rarePair.length
+      && res.rare.length < res.selected.length) {
+      const keep = withinIds(s, qt.orQuery(res.rare), rows.map((r) => Number(r.rowid)));
+      rows = rows.filter((r) => keep.has(Number(r.rowid)));
+    }
     rows.forEach((r, order) => {
       const h = s.hit.get(r.rowid);
       if (!h) return;
       cands.push({ ...h, chunkId: Number(r.rowid), score: round6(r.s), order, superseded: !!h.superseded, exactId: false });
     });
     if (filtered) cands = cands.filter((c) => passesFilters(c, opts));
-    // When every selected form is rare, each hit already holds one and the second MATCH is not needed; with a rare
-    // pair the query itself keeps only the chunks holding both words.
-    if (mode === 'hook' && !opts.exact && cands.length && !res.rarePair.length
-      && res.rare.length < res.selected.length) {
-      const keep = withinIds(s, qt.orQuery(res.rare), cands);
-      cands = cands.filter((c) => keep.has(c.chunkId));
-    }
     const idForms = res.selected.filter(qt.isIdForm);
     if (idForms.length && cands.length) {
-      const ids = withinIds(s, qt.orQuery(idForms), cands);
+      const ids = withinIds(s, qt.orQuery(idForms), cands.map((c) => c.chunkId));
       for (const c of cands) c.exactId = ids.has(c.chunkId);
     }
   } catch (e) {

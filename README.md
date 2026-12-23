@@ -84,8 +84,8 @@ With no scopes the hook is active nowhere; with no index it is silent. Every key
 - **Recover:** after a compaction, one line names the docs this session had read that changed since.
 - **Stay fresh:** a file Claude edits is reindexed at once; a background pass picks up everything else.
 
-`XCUE=off` turns every hook off. Uninstalling the plugin leaves `XCUE_HOME` in place; delete it to remove the index,
-logs and config. Exactly what each hook adds: [`docs/HOOKS.md`](docs/HOOKS.md).
+`XCUE=off` turns every hook off. Uninstalling the plugin leaves `XCUE_HOME` in place; delete it, and the config's
+`indexDir` if that is elsewhere, to remove the index, logs and config. Exactly what each hook adds: [`docs/HOOKS.md`](docs/HOOKS.md).
 
 **What xcue never does:** write to your docs, delete or expire anything, open a network connection, add text at
 session start, or block a prompt (on any error a hook exits quietly and logs a line).
